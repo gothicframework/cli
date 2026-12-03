@@ -89,14 +89,16 @@ func (command *DeployCommand) Deploy(stage string, action string) error {
 		return fmt.Errorf("Deploy configuration missing in gothic.config.go")
 	}
 
-	// A stage must be declared in gothic.config.go (Deploy.Providers.AWS.Stages). Deploying an
+	// A stage must be declared in gothic.config.go under the selected provider
+	// (Deploy.Providers.AWS.Stages or Deploy.Providers.GCP.Stages). Deploying an
 	// undeclared stage is almost always a typo (e.g. "de" instead of "dev") that
-	// would silently stand up an entire parallel set of AWS resources under the
+	// would silently stand up an entire parallel set of cloud resources under the
 	// wrong name. Block it. Delete stays permissive so an orphaned or renamed
 	// stage can still be torn down.
-	if _, ok := config.Deploy.Providers.AWS.Stages[stage]; !ok {
+	stagePath, stageNames, declared := declaredStages(config.Deploy)
+	if !declared[stage] {
 		if action == "deploy" {
-			return fmt.Errorf("%q is not a stage declared in gothic.config.go (Deploy.Providers.AWS.Stages).%s", stage, declaredStagesHint(config.Deploy.Providers.AWS.Stages))
+			return fmt.Errorf("%q is not a stage declared in gothic.config.go (%s).%s", stage, stagePath, declaredStagesHint(stagePath, stageNames))
 		}
 		fmt.Println(paint(clrYellow, fmt.Sprintf("⚠ stage %q is not declared in gothic.config.go — proceeding with teardown anyway.", stage)))
 	}
@@ -156,7 +158,7 @@ func (command *DeployCommand) Deploy(stage string, action string) error {
 	engine := command.cli.Engine
 	cdn := command.cli.CDN
 	if engine == nil || cdn == nil {
-		return errors.New("deployment engine not initialized (AWS config failed to load)")
+		return errors.New("deployment engine not initialized (config failed to load)")
 	}
 
 	if err := engine.Prepare(ctx, stage); err != nil {
@@ -170,12 +172,10 @@ func (command *DeployCommand) Deploy(stage string, action string) error {
 			Stage:       stage,
 			ProjectName: config.ProjectName,
 			Suffix:      suffix,
-			Region:      config.Deploy.Providers.AWS.Region,
+			Region:      deployRegion(config.Deploy),
 			Outputs:     map[string]string{},
 		}
-		if stageCfg, ok := config.Deploy.Providers.AWS.Stages[stage]; ok {
-			gctx.Env = stageCfg.ENV
-		}
+		gctx.Env = stageEnv(config.Deploy, stage)
 		// BeforeDeploy fires after Prepare but before any image build / apply so a
 		// failing hook aborts the deploy without touching ECR or tofu state.
 		if gctx, err = runHook(".", "BeforeDeploy", gctx); err != nil {
@@ -276,18 +276,60 @@ func ensureGitignore(entries ...string) {
 	}
 }
 
+// declaredStages collects the selected provider's declared stage names and the
+// config path they are declared under, so the deploy guard speaks in the
+// provider's own terms (AWS Stages vs GCP Stages).
+func declaredStages(dc *gothic_cli.DeployConfig) (stagePath string, names []string, declared map[string]bool) {
+	declared = map[string]bool{}
+	switch dc.Provider {
+	case gothic_cli.GCP:
+		stagePath = "Deploy.Providers.GCP.Stages"
+		for s := range dc.Providers.GCP.Stages {
+			declared[s] = true
+			names = append(names, s)
+		}
+	default:
+		stagePath = "Deploy.Providers.AWS.Stages"
+		for s := range dc.Providers.AWS.Stages {
+			declared[s] = true
+			names = append(names, s)
+		}
+	}
+	return stagePath, names, declared
+}
+
 // declaredStagesHint renders the " Declared stages: a, b, c." suffix (or a hint
 // to add one when none exist) appended to the invalid-stage error message.
-func declaredStagesHint(stages map[string]gothic_cli.EnvVariables) string {
-	if len(stages) == 0 {
-		return " No stages are declared — add one under Deploy.Providers.AWS.Stages first."
-	}
-	names := make([]string, 0, len(stages))
-	for s := range stages {
-		names = append(names, s)
+func declaredStagesHint(stagePath string, names []string) string {
+	if len(names) == 0 {
+		return fmt.Sprintf(" No stages are declared: add one under %s first.", stagePath)
 	}
 	sort.Strings(names)
 	return " Declared stages: " + strings.Join(names, ", ") + "."
+}
+
+// deployRegion returns the selected provider's region for the lifecycle-hook
+// context: AWS keeps it on Providers.AWS, GCP on Providers.GCP.
+func deployRegion(dc *gothic_cli.DeployConfig) string {
+	if dc.Provider == gothic_cli.GCP {
+		return dc.Providers.GCP.Region
+	}
+	return dc.Providers.AWS.Region
+}
+
+// stageEnv returns the selected provider's ENV map for the stage (nil when the
+// stage is undeclared).
+func stageEnv(dc *gothic_cli.DeployConfig, stage string) map[string]gothic_config.EnvValue {
+	if dc.Provider == gothic_cli.GCP {
+		if s, ok := dc.Providers.GCP.Stages[stage]; ok {
+			return s.ENV
+		}
+		return nil
+	}
+	if s, ok := dc.Providers.AWS.Stages[stage]; ok {
+		return s.ENV
+	}
+	return nil
 }
 
 // runHook runs a lifecycle hook (e.g. "BeforeDeploy", "AfterDeploy") if it is
