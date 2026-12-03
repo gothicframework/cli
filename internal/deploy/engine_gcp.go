@@ -186,7 +186,10 @@ func (e *GcpEngine) Build(ctx context.Context, tag string) (string, error) {
 		return "", fmt.Errorf("configuring docker credential helper for %s: %w", registry, err)
 	}
 
-	uri := fmt.Sprintf("%s/%s/%s", registry, gcp.Project, e.garRepo)
+	// The image reference carries an image path segment (repo/app:tag): Artifact
+	// Registry rejects a push at the repository root with 400 on the manifest
+	// request, and repo/app:tag is the documented reference shape.
+	uri := fmt.Sprintf("%s/%s/%s/app", registry, gcp.Project, e.garRepo)
 	e.garImageURI = uri + ":" + tag
 
 	dockerfilePath := e.config.DockerfilePath
