@@ -104,7 +104,11 @@ func Parse(projectRoot string) (*cli.Config, error) {
 				}
 			}
 		case "Runtime":
-			cfg.Runtime = parseRuntime(kv.Value)
+			rc, err := parseRuntime(fset, kv.Value)
+			if err != nil {
+				return nil, err
+			}
+			cfg.Runtime = rc
 		case "Deploy":
 			dc, err := parseDeploy(fset, kv.Value)
 			if err != nil {
@@ -112,6 +116,13 @@ func Parse(projectRoot string) (*cli.Config, error) {
 			}
 			cfg.Deploy = dc
 		}
+	}
+
+	// The production cache and serving rules are enforced at load time: the
+	// config is the contract, and whatever it cannot deliver fails here with
+	// the reason instead of downgrading silently at deploy time.
+	if err := validateParsed(cfg); err != nil {
+		return nil, err
 	}
 
 	// GoModName from go.mod
@@ -161,67 +172,149 @@ func isFrameworkModulePath(path string) bool {
 }
 
 func parseDeploy(fset *token.FileSet, v ast.Expr) (*cli.DeployConfig, error) {
-	// Deploy is &gothic.DeployConfig{Provider: ..., Providers: gothic.Providers{...}}
+	// Deploy is &gothic.DeployConfig{Target: ..., Providers: gothic.Providers{...}}
 	lit, ok := compositeLit(v)
 	if !ok {
 		return nil, nil
 	}
-	// Provider defaults to AWS (the zero value) when the field is omitted.
-	dc := &cli.DeployConfig{Provider: cli.AWS}
+	// Target defaults to AWS (the zero value) when the field is omitted.
+	dc := &cli.DeployConfig{Target: cli.AWS}
 	for _, elt := range lit.Elts {
 		kv, ok := elt.(*ast.KeyValueExpr)
 		if !ok {
 			continue
 		}
 		switch identName(kv.Key) {
-		case "Provider":
+		case "Target":
 			p, err := parseProvider(fset, kv.Value)
 			if err != nil {
 				return nil, err
 			}
-			dc.Provider = p
+			dc.Target = p
+		case "Provider":
+			return nil, fmt.Errorf("Deploy.Provider was renamed to Deploy.Target in v4 at %s: change the field name to Target (the value, e.g. gothic.GCP, stays the same)", fset.Position(kv.Key.Pos()))
 		case "Providers":
-			providers, err := parseProviders(fset, kv.Value)
+			providers, saw, err := parseProviders(fset, kv.Value)
 			if err != nil {
 				return nil, err
 			}
 			dc.Providers = providers
+			dc.DeclaredBlocks = saw
 		}
 	}
 	return dc, nil
 }
 
-// parseRuntime reads a Runtime{...} block and extracts the CLI-relevant subset
-// (currently only ServeStaticFiles). Like parseProvider, there is no type checker,
-// so it keys off the TRAILING identifier name of the ServeStaticFiles value —
-// handling gothic.EMBEDDED / config.DISK (SelectorExpr) and a bare EMBEDDED
-// (Ident, under a dot-import) alike. An omitted field, an unreadable/dynamic
-// value, or an unknown mode falls back to config.CDN — the zero value
-// and documented default — mirroring parseProvider's permissive fallback.
-func parseRuntime(v ast.Expr) cli.RuntimeConfig {
+// parseRuntime reads a Runtime{...} block and extracts the CLI-relevant subset:
+// ServeStaticFiles, the production CacheStrategy and the CacheConfig (the cache
+// matrix validation and the generated stack need both). Like parseProvider,
+// there is no type checker, so it keys off the TRAILING identifier name of the
+// value — handling gothic.EMBEDDED / config.DISK (SelectorExpr) and a bare
+// EMBEDDED (Ident, under a dot-import) alike. A dynamic/unreadable value is
+// silently ignored (the permissive parse contract); an unrecognized IDENTIFIER
+// is a config error with the position, per the honest-config rule.
+func parseRuntime(fset *token.FileSet, v ast.Expr) (cli.RuntimeConfig, error) {
 	rc := cli.RuntimeConfig{ServeStaticFiles: config.CDN}
 	lit, ok := compositeLit(v)
 	if !ok {
-		return rc
+		return rc, nil
 	}
 	for _, elt := range lit.Elts {
 		kv, ok := elt.(*ast.KeyValueExpr)
 		if !ok {
 			continue
 		}
-		if identName(kv.Key) != "ServeStaticFiles" {
-			continue
-		}
-		switch providerIdentName(kv.Value) {
-		case "DISK", "ALL_ENVS": // ALL_ENVS: legacy name for DISK (pre-cloud-agnostic rename).
-			rc.ServeStaticFiles = config.DISK
-		case "EMBEDDED":
-			rc.ServeStaticFiles = config.EMBEDDED
-		default: // "CDN"/"HOT_RELOAD_ONLY" (legacy), an unknown name, or a non-identifier value.
-			rc.ServeStaticFiles = config.CDN
+		switch identName(kv.Key) {
+		case "ServeStaticFiles":
+			name := providerIdentName(kv.Value)
+			switch name {
+			case "DISK", "ALL_ENVS": // ALL_ENVS: legacy name for DISK (pre-cloud-agnostic rename).
+				rc.ServeStaticFiles = config.DISK
+			case "EMBEDDED":
+				rc.ServeStaticFiles = config.EMBEDDED
+			case "CDN", "HOT_RELOAD_ONLY": // CDN zero value; HOT_RELOAD_ONLY: legacy name.
+				rc.ServeStaticFiles = config.CDN
+			case "": // dynamic/unreadable value: permissive fallback to the default.
+				rc.ServeStaticFiles = config.CDN
+			default:
+				return rc, fmt.Errorf("unknown static-files mode %q at %s: valid modes are gothic.CDN, gothic.DISK, gothic.EMBEDDED", name, fset.Position(kv.Value.Pos()))
+			}
+		case "CacheStrategy":
+			name := providerIdentName(kv.Value)
+			switch name {
+			case "CACHE_CONTROL_HEADERS":
+				rc.CacheStrategy = config.CACHE_CONTROL_HEADERS
+			case "IN_MEMORY":
+				rc.CacheStrategy = config.IN_MEMORY
+			case "REDIS":
+				rc.CacheStrategy = config.REDIS
+			case "LOCAL_FILES":
+				rc.CacheStrategy = config.LOCAL_FILES
+			case "": // dynamic/unreadable value: keep the zero value (the documented default).
+			default:
+				return rc, fmt.Errorf("unknown cache strategy %q at %s: valid strategies are gothic.CACHE_CONTROL_HEADERS, gothic.IN_MEMORY, gothic.REDIS, gothic.LOCAL_FILES", name, fset.Position(kv.Value.Pos()))
+			}
+		case "CacheConfig":
+			cc, err := parseCacheConfig(fset, kv.Value)
+			if err != nil {
+				return rc, err
+			}
+			rc.CacheConfig = cc
 		}
 	}
-	return rc
+	return rc, nil
+}
+
+// parseCacheConfig reads a gothic.CacheConfig literal into the mirror. The Redis
+// source field carries the deploy decision (provision a private instance vs
+// inject an external URL); unrecognized fields follow the static-literal
+// contract and are ignored.
+func parseCacheConfig(fset *token.FileSet, v ast.Expr) (*config.CacheConfig, error) {
+	lit, ok := compositeLit(v)
+	if !ok {
+		return nil, nil
+	}
+	cc := &config.CacheConfig{}
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		switch identName(kv.Key) {
+		case "RedisURL":
+			if s, ok := stringLit(kv.Value); ok {
+				cc.RedisURL = s
+			}
+		case "RedisPassword":
+			if s, ok := stringLit(kv.Value); ok {
+				cc.RedisPassword = s
+			}
+		case "RedisTLS":
+			if b, ok := boolLit(kv.Value); ok {
+				cc.RedisTLS = b
+			}
+		case "CacheFilesPath":
+			if s, ok := stringLit(kv.Value); ok {
+				cc.CacheFilesPath = s
+			}
+		case "Compression":
+			if b, ok := boolLit(kv.Value); ok {
+				cc.Compression = b
+			}
+		case "CompressionMethod":
+			switch providerIdentName(kv.Value) {
+			case "GZIP":
+				cc.CompressionMethod = config.GZIP
+			case "BROTLI":
+				cc.CompressionMethod = config.BROTLI
+			}
+		case "MaxEntries":
+			if n, ok := intLit(kv.Value); ok {
+				cc.MaxEntries = n
+			}
+		}
+	}
+	return cc, nil
 }
 
 // parseProvider maps a Provider selector (e.g. gothic.AWS, gothic.GCP) or a bare
@@ -240,8 +333,10 @@ func parseProvider(fset *token.FileSet, v ast.Expr) (cli.Provider, error) {
 		return cli.AWS, nil
 	case "GCP":
 		return cli.GCP, nil
+	case "Binary":
+		return cli.Binary, nil
 	default:
-		return cli.AWS, fmt.Errorf("unknown deploy provider %q at %s: valid providers are gothic.AWS, gothic.GCP", name, fset.Position(v.Pos()))
+		return cli.AWS, fmt.Errorf("unknown deploy target %q at %s: valid targets are gothic.AWS, gothic.GCP, gothic.Binary", name, fset.Position(v.Pos()))
 	}
 }
 
@@ -259,11 +354,14 @@ func providerIdentName(e ast.Expr) string {
 
 // parseProviders walks Providers{AWS: gothic.AWSProvider{...}, GCP: gothic.GCPProvider{...}}
 // and extracts each provider's deploy settings into the internal mirror types.
-func parseProviders(fset *token.FileSet, v ast.Expr) (cli.Providers, error) {
+// The returned map records which blocks the file literally declared (see
+// DeployConfig.DeclaredBlocks).
+func parseProviders(fset *token.FileSet, v ast.Expr) (cli.Providers, map[string]bool, error) {
 	providers := cli.Providers{}
+	saw := map[string]bool{}
 	lit, ok := compositeLit(v)
 	if !ok {
-		return providers, nil
+		return providers, saw, nil
 	}
 	for _, elt := range lit.Elts {
 		kv, ok := elt.(*ast.KeyValueExpr)
@@ -274,18 +372,20 @@ func parseProviders(fset *token.FileSet, v ast.Expr) (cli.Providers, error) {
 		case "AWS":
 			aws, err := parseAWSProvider(fset, kv.Value)
 			if err != nil {
-				return providers, err
+				return providers, saw, err
 			}
 			providers.AWS = aws
+			saw["AWS"] = true
 		case "GCP":
 			gcp, err := parseGCPProvider(fset, kv.Value)
 			if err != nil {
-				return providers, err
+				return providers, saw, err
 			}
 			providers.GCP = gcp
+			saw["GCP"] = true
 		}
 	}
-	return providers, nil
+	return providers, saw, nil
 }
 
 // parseAWSProvider extracts the AWS deploy settings from a gothic.AWSProvider
@@ -356,6 +456,16 @@ func parseGCPProvider(fset *token.FileSet, v ast.Expr) (cli.GCPProvider, error) 
 		case "Region":
 			if s, ok := stringLit(kv.Value); ok {
 				gcp.Region = s
+			}
+		case "Serving":
+			name := providerIdentName(kv.Value)
+			switch name {
+			case "GCPCloudRunBasic":
+				gcp.Serving = config.GCPCloudRunBasic
+			case "GCPCDNWithLoadBalancer":
+				gcp.Serving = config.GCPCDNWithLoadBalancer
+			default:
+				return gcp, fmt.Errorf("unknown GCP serving profile %q at %s: valid profiles are gothic.GCPCloudRunBasic and gothic.GCPCDNWithLoadBalancer", name, fset.Position(kv.Value.Pos()))
 			}
 		case "Stages":
 			stages, err := parseGCPStages(fset, kv.Value)
@@ -749,4 +859,19 @@ func intLit(e ast.Expr) (int, bool) {
 		return 0, false
 	}
 	return n, true
+}
+
+// boolLit reads a boolean literal (true / false identifiers).
+func boolLit(e ast.Expr) (bool, bool) {
+	id, ok := e.(*ast.Ident)
+	if !ok {
+		return false, false
+	}
+	switch id.Name {
+	case "true":
+		return true, true
+	case "false":
+		return false, true
+	}
+	return false, false
 }

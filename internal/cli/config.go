@@ -52,28 +52,41 @@ type Config struct {
 }
 
 // RuntimeConfig mirrors the subset of config.RuntimeConfig the CLI needs to make
-// build-time decisions. Today that is only ServeStaticFiles: it drives whether a
-// root gothic_embed.go is generated to bake ./public into the server binary
-// (config.EMBEDDED) — the zero value is config.CDN, matching the
-// documented default when a project omits the Runtime block.
+// build- and deploy-time decisions: ServeStaticFiles drives whether a root
+// gothic_embed.go is generated to bake ./public into the server binary
+// (config.EMBEDDED), and the cache strategy/config drive the deploy-time cache
+// validation (a production cloud only accepts a centralized cache strategy).
+// The zero value matches the documented defaults (config.CDN +
+// config.CACHE_CONTROL_HEADERS) when a project omits the Runtime block.
 type RuntimeConfig struct {
 	ServeStaticFiles config.StaticFilesMode `json:"serveStaticFiles"`
+	CacheStrategy    config.CacheType       `json:"cacheStrategy"`
+	CacheConfig      *config.CacheConfig    `json:"cacheConfig,omitempty"`
 }
 
 // Provider mirrors config.Provider: the internal enum the AST parser produces to
-// select a deploy provider. AWS is the zero value; GCP is the second value.
+// select a deploy target cloud. AWS is the zero value; GCP is the second value;
+// Binary is the third (the self-hosting target, no cloud engine).
 type Provider int
 
 const (
 	AWS Provider = iota
 	GCP
+	Binary
 )
 
-// DeployConfig mirrors config.DeployConfig: a provider selector plus per-provider
-// settings. The AWS-specific fields moved under Providers.AWS.
+// DeployConfig mirrors config.DeployConfig: the active target cloud plus the
+// per-provider settings. Target names which Providers block a deploy reads.
 type DeployConfig struct {
-	Provider  Provider  `json:"provider"`
+	Target    Provider  `json:"target"`
 	Providers Providers `json:"providers"`
+
+	// DeclaredBlocks records which Providers blocks the config file literally
+	// declared (e.g. "GCP", "AWS"), as parse metadata for validation: a Target
+	// pointing at a cloud with no declared block is a config error, and the
+	// zero value of an undeclared struct is indistinguishable from a declared
+	// empty one without this record.
+	DeclaredBlocks map[string]bool `json:"-"`
 }
 
 // Providers mirrors config.Providers.
@@ -105,11 +118,15 @@ type EnvVariables struct {
 }
 
 // GCPProvider mirrors config.GCPProvider: the GCP-specific deploy settings.
+// Serving reuses the user-facing config.GCPServing type directly (like the
+// per-stage *config.EnvValue fields) so the serving profile has a single
+// source of truth; the parser fills it and tfgen consumes it.
 type GCPProvider struct {
 	Project  string            `json:"project"`
 	Region   string            `json:"region"`
+	Serving  config.GCPServing `json:"serving"`
 	Stages   map[string]GCPStageEnv `json:"stages"`
-	Provider string            `json:"provider"` // "gcloud" — the CLI binary the user has installed
+	Provider string            `json:"provider"` // "gcloud": the CLI binary the user has installed
 }
 
 // GCPStageEnv mirrors the GCP stage config with ENV variables and custom domain.

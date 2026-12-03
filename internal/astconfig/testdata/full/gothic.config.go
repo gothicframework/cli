@@ -16,7 +16,7 @@ var Config = gothic.Config{
 		Quality:           82,
 	},
 	Deploy: &gothic.DeployConfig{
-		Provider: gothic.AWS,
+		Target: gothic.AWS,
 		Providers: gothic.Providers{
 			AWS: gothic.AWSProvider{
 				ServerMemory:  1024,

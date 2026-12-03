@@ -5,7 +5,7 @@ import gothic "github.com/gothicframework/core/config"
 var Config = gothic.Config{
 	ProjectName: "badenv",
 	Deploy: &gothic.DeployConfig{
-		Provider: gothic.AWS,
+		Target: gothic.AWS,
 		Providers: gothic.Providers{
 			AWS: gothic.AWSProvider{
 				Region: "us-east-1",

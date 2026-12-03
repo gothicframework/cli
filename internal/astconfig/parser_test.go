@@ -2,6 +2,7 @@ package astconfig
 
 import (
 	"go/parser"
+	"go/token"
 	"strings"
 	"testing"
 
@@ -18,7 +19,8 @@ func runtimeMode(t *testing.T, src string) config.StaticFilesMode {
 	if err != nil {
 		t.Fatalf("ParseExpr(%q): %v", src, err)
 	}
-	return parseRuntime(expr).ServeStaticFiles
+	rc, _ := parseRuntime(token.NewFileSet(), expr)
+	return rc.ServeStaticFiles
 }
 
 func TestParseRuntimeServeStaticFilesEmbedded(t *testing.T) {
@@ -79,8 +81,8 @@ func TestParseBasic(t *testing.T) {
 	if cfg.Deploy == nil {
 		t.Fatal("Deploy is nil")
 	}
-	if cfg.Deploy.Provider != cli.AWS {
-		t.Errorf("Provider = %d, want AWS (%d)", cfg.Deploy.Provider, cli.AWS)
+	if cfg.Deploy.Target != cli.AWS {
+		t.Errorf("Target = %d, want AWS (%d)", cfg.Deploy.Target, cli.AWS)
 	}
 	aws := cfg.Deploy.Providers.AWS
 	if aws.Region != "us-east-1" {
@@ -137,8 +139,8 @@ func TestParseFull(t *testing.T) {
 	if cfg.Deploy == nil {
 		t.Fatal("Deploy is nil")
 	}
-	if cfg.Deploy.Provider != cli.AWS {
-		t.Errorf("Provider = %d, want AWS (%d)", cfg.Deploy.Provider, cli.AWS)
+	if cfg.Deploy.Target != cli.AWS {
+		t.Errorf("Target = %d, want AWS (%d)", cfg.Deploy.Target, cli.AWS)
 	}
 	aws := cfg.Deploy.Providers.AWS
 	if aws.ServerMemory != 1024 || aws.ServerTimeout != 60 {
@@ -201,8 +203,8 @@ func TestParseProviderDefaultsToAWS(t *testing.T) {
 	if cfg.Deploy == nil {
 		t.Fatal("Deploy is nil")
 	}
-	if cfg.Deploy.Provider != cli.AWS {
-		t.Errorf("Provider = %d, want AWS (%d) by default", cfg.Deploy.Provider, cli.AWS)
+	if cfg.Deploy.Target != cli.AWS {
+		t.Errorf("Target = %d, want AWS (%d) by default", cfg.Deploy.Target, cli.AWS)
 	}
 	if cfg.Deploy.Providers.AWS.Region != "eu-west-1" {
 		t.Errorf("Region = %q, want eu-west-1", cfg.Deploy.Providers.AWS.Region)
@@ -214,10 +216,10 @@ func TestParseProviderDefaultsToAWS(t *testing.T) {
 func TestParseUnknownProvider(t *testing.T) {
 	_, err := Parse("testdata/badprovider")
 	if err == nil {
-		t.Fatal("expected error for unknown deploy provider, got nil")
+		t.Fatal("expected error for unknown deploy target, got nil")
 	}
-	if !strings.Contains(err.Error(), "unknown deploy provider") {
-		t.Errorf("error = %q, want it to contain %q", err.Error(), "unknown deploy provider")
+	if !strings.Contains(err.Error(), "unknown deploy target") {
+		t.Errorf("error = %q, want it to contain %q", err.Error(), "unknown deploy target")
 	}
 }
 
@@ -232,8 +234,8 @@ func TestParseGCPProvider(t *testing.T) {
 	if cfg.Deploy == nil {
 		t.Fatal("Deploy is nil")
 	}
-	if cfg.Deploy.Provider != cli.GCP {
-		t.Errorf("Provider = %d, want GCP (%d)", cfg.Deploy.Provider, cli.GCP)
+	if cfg.Deploy.Target != cli.GCP {
+		t.Errorf("Target = %d, want GCP (%d)", cfg.Deploy.Target, cli.GCP)
 	}
 	gcp := cfg.Deploy.Providers.GCP
 	if gcp.Project != "my-app-prod" {

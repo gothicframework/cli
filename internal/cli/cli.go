@@ -169,7 +169,7 @@ func (cli *GothicCli) GetConfig() (Config, error) {
 	// AWS config (shared profile + region) is loaded once here so deploy-time
 	// code paths need not reload it.
 	if config.Deploy != nil && NewDeploymentEngine != nil && NewCDNEngine != nil {
-		switch config.Deploy.Provider {
+		switch config.Deploy.Target {
 		case GCP:
 			// GCP uses ADC (application-default credentials) + gcloud: there
 			// is no AWS-style shared config to load, so the awsCfg argument
@@ -195,8 +195,13 @@ func (cli *GothicCli) GetConfig() (Config, error) {
 			}
 			cli.Engine = engine
 			cli.CDN = NewCDNEngine(cli.config, awsCfg)
+		case Binary:
+			// The self-hosting target touches no cloud: no engine is wired, and
+			// the deploy command builds the server binary instead.
+			cli.Engine = nil
+			cli.CDN = nil
 		default:
-			return Config{}, fmt.Errorf("deploy provider not supported yet: only AWS and GCP are available")
+			return Config{}, fmt.Errorf("deploy target not supported yet: only AWS, GCP and Binary are available")
 		}
 	}
 	return config, nil

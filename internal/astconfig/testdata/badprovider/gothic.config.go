@@ -7,7 +7,7 @@ import gothic "github.com/gothicframework/core/config"
 var Config = gothic.Config{
 	ProjectName: "badproviderapp",
 	Deploy: &gothic.DeployConfig{
-		Provider: gothic.Azure,
+		Target: gothic.Azure,
 		Providers: gothic.Providers{
 			AWS: gothic.AWSProvider{
 				Region: "us-east-1",

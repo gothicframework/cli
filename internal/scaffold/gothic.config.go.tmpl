@@ -32,8 +32,10 @@ var Config = gothic.Config{
 		ServeStaticFiles:      gothic.CDN,
 	},
 	Deploy: &gothic.DeployConfig{
-		// Provider selects the cloud to deploy to. v3 ships AWS only.
-		Provider: gothic.AWS,
+		// Target selects the ACTIVE cloud of this deploy: gothic.AWS,
+		// gothic.GCP, or gothic.Binary (build the server binary and self-host
+		// it; no cloud is touched). The target's settings live under Providers.
+		Target: gothic.AWS,
 		Providers: gothic.Providers{
 			AWS: gothic.AWSProvider{
 				ServerMemory:  512,
