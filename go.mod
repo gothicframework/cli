@@ -18,7 +18,7 @@ require (
 	github.com/go-chi/chi/v5 v5.2.5
 	github.com/go-rod/rod v0.116.2
 	github.com/gothicframework/components v1.3.0
-	github.com/gothicframework/core v1.6.1-beta.4
+	github.com/gothicframework/core v1.6.1-beta.5
 	github.com/hashicorp/terraform-exec v0.25.2
 	github.com/joho/godotenv v1.5.1
 	github.com/modelcontextprotocol/go-sdk v1.7.0
@@ -111,4 +111,5 @@ require (
 	golang.org/x/time v0.15.0 // indirect
 	gotest.tools/v3 v3.5.2 // indirect
 )
+
 
