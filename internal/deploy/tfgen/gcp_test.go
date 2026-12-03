@@ -220,8 +220,8 @@ func TestGcpCDNProfileGeneratesEdgeStack(t *testing.T) {
 	if _, ok := iam["public"]; ok {
 		t.Error("CDN profile must not grant allUsers invoker")
 	}
-	if got := iam["lb_invoker"].(map[string]any)["member"]; got != "service-${data.google_project.project.number}@serverless-rosa-proxy.iam.gserviceaccount.com" {
-		t.Errorf("invoker member = %v, want the LB service agent", got)
+	if got := iam["lb_invoker"].(map[string]any)["member"]; got != "serviceAccount:service-${data.google_project.project.number}@serverless-rosa-proxy.iam.gserviceaccount.com" {
+		t.Errorf("invoker member = %v, want the LB service agent with the serviceAccount: prefix", got)
 	}
 	// The app runs as its own least-privilege service account; the account_id
 	// derivation must respect the GCP 30-char cap for long service names.

@@ -222,13 +222,15 @@ func addGcpCdnStack(resources map[string]interface{}, params TfGenParams) {
 	}
 	// Only the load balancer's service agent may invoke the service: no
 	// anonymous traffic reaches the app through the run.app URL in this
-	// profile; everything arrives through the edge.
+	// profile; everything arrives through the edge. The IAM member carries
+	// the serviceAccount: prefix (the form the provider's member validation
+	// accepts for the Cloud Run service agent).
 	resources["google_cloud_run_service_iam_member"] = map[string]interface{}{
 		"lb_invoker": map[string]interface{}{
 			"service":  "${google_cloud_run_service.main.name}",
 			"location": "${var.region}",
 			"role":     "roles/run.invoker",
-			"member":   "service-${data.google_project.project.number}@serverless-rosa-proxy.iam.gserviceaccount.com",
+			"member":   "serviceAccount:service-${data.google_project.project.number}@serverless-rosa-proxy.iam.gserviceaccount.com",
 		},
 	}
 	// Serverless NEG: the LB's backend group pointing at the Cloud Run service.
