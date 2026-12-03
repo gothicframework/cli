@@ -55,7 +55,7 @@ func GcpResources(params TfGenParams) map[string]interface{} {
 		},
 	}
 	if params.Serving == config.GCPCDNWithLoadBalancer {
-		addGcpCdnStack(resources)
+		addGcpCdnStack(resources, params)
 		addGcpDNSRecordSets(resources, params)
 		return resources
 	}
@@ -166,6 +166,24 @@ func gcpServiceSpec(params TfGenParams) map[string]interface{} {
 	return spec
 }
 
+// gcpServiceAccountID derives the app service account's account_id, which the
+// GCP API caps at 30 characters: the service name (project-stage-suffix) plus
+// "-app" can exceed it. The derivation keeps the head of the name and its
+// unique deterministic suffix (the last 8 characters), so the id stays
+// deterministic and collision-free within the project.
+func gcpServiceAccountID(serviceName string) string {
+	id := serviceName + "-app"
+	if len(id) <= 30 {
+		return id
+	}
+	const (
+		maxID = 30
+		tail  = 8
+	)
+	head := maxID - len("-app") - tail
+	return serviceName[:head] + serviceName[len(serviceName)-tail:] + "-app"
+}
+
 // addGcpCdnStack materializes the CDN profile's edge: the private bucket, the
 // app service account (bucket reader only), the serverless NEG fronting the
 // Cloud Run service, the global backend service with Cloud CDN enabled, the
@@ -175,7 +193,7 @@ func gcpServiceSpec(params TfGenParams) map[string]interface{} {
 // The domain maps here, not to the service: DNS points at the reserved IP and
 // the Google-managed certificate is issued for it, so no Cloud Run domain
 // mapping exists in this profile.
-func addGcpCdnStack(resources map[string]interface{}) {
+func addGcpCdnStack(resources map[string]interface{}, params TfGenParams) {
 	// GCS bucket for the synced /public/* assets. It stays private: the
 	// deploy writes objects with its own deploy-time credentials, and the only
 	// reader is the app service account that streams them on /public/*.
@@ -191,7 +209,7 @@ func addGcpCdnStack(resources map[string]interface{}) {
 	// service-account key file is ever created.
 	resources["google_service_account"] = map[string]interface{}{
 		"app": map[string]interface{}{
-			"account_id":   "${var.service_name}-app",
+			"account_id":   gcpServiceAccountID(params.LambdaName),
 			"display_name": "${var.service_name} app",
 		},
 	}

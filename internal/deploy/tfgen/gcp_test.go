@@ -223,10 +223,17 @@ func TestGcpCDNProfileGeneratesEdgeStack(t *testing.T) {
 	if got := iam["lb_invoker"].(map[string]any)["member"]; got != "service-${data.google_project.project.number}@serverless-rosa-proxy.iam.gserviceaccount.com" {
 		t.Errorf("invoker member = %v, want the LB service agent", got)
 	}
-	// The app runs as its own least-privilege service account.
+	// The app runs as its own least-privilege service account; the account_id
+	// derivation must respect the GCP 30-char cap for long service names.
 	spec := res["google_cloud_run_service"].(map[string]any)["main"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
 	if got := spec["service_account_name"]; got != "${google_service_account.app.email}" {
 		t.Errorf("service_account_name = %v, want the app SA", got)
+	}
+	if got := gcpServiceAccountID("gothic-basic16-dev-a4bdfbda"); got != "gothic-basic16-deva4bdfbda-app" {
+		t.Errorf("gcpServiceAccountID(long) = %q, want the head+tail derivation within 30 chars (len %d)", got, len(got))
+	}
+	if got := gcpServiceAccountID("short-svc"); got != "short-svc-app" {
+		t.Errorf("gcpServiceAccountID(short) = %q, want the plain name plus -app", got)
 	}
 	// No Cloud Run domain mapping exists on the CDN profile: the domain lives
 	// on the certificate, and DNS points at the reserved IP.
