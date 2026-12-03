@@ -101,6 +101,29 @@ var gothicReservedNames = map[string]bool{
 // Generator materialises an OpenTofu working directory for the AWS Gothic stack.
 type Generator struct{}
 
+// cleanReserved removes every stale Gothic-owned file still sitting in workDir
+// from a previous generate (the dir persists across deploys; tofu reads every
+// .tf.json in it). Only reserved names are touched, and they are Gothic's own:
+// the infra merge rejects user files carrying them.
+func (g *Generator) cleanReserved(workDir string) error {
+	entries, err := os.ReadDir(workDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("reading work dir %q: %w", workDir, err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !gothicReservedNames[entry.Name()] {
+			continue
+		}
+		if err := os.Remove(filepath.Join(workDir, entry.Name())); err != nil {
+			return fmt.Errorf("removing stale %q from the work dir: %w", entry.Name(), err)
+		}
+	}
+	return nil
+}
+
 // NewGenerator returns a ready-to-use Generator.
 func NewGenerator() *Generator { return &Generator{} }
 
@@ -115,6 +138,16 @@ func NewGenerator() *Generator { return &Generator{} }
 func (g *Generator) Prepare(workDir string, params TfGenParams) error {
 	if err := os.MkdirAll(workDir, 0755); err != nil {
 		return fmt.Errorf("create work dir %q: %w", workDir, err)
+	}
+
+	// The work dir persists across deploys: a previous generate may have left
+	// Gothic files the new generate no longer writes (e.g. the domain outputs
+	// of a Basic-profile stack, still on disk after a switch to the CDN
+	// profile), and tofu reads every .tf.json there. Every reserved name is
+	// Gothic-owned (the infra merge rejects user files under them), so they
+	// can be removed unconditionally before regenerating.
+	if err := g.cleanReserved(workDir); err != nil {
+		return err
 	}
 
 	// The GCP stack shares the working-dir contract (same file set, same

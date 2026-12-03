@@ -529,6 +529,49 @@ func TestGcpRejectsSSMSecretsSources(t *testing.T) {
 }
 
 // TestGcpPrepareRequiresRegion verifies the clear failure when Region is unset.
+// TestGcpPrepareRemovesStaleOutputs pins the work-dir hygiene: a file Gothic
+// wrote in an earlier generate but no longer writes (e.g. the domain outputs
+// of a Basic-profile stack, still on disk after switching to the CDN profile)
+// must be removed by the next Prepare, because tofu reads every .tf.json in
+// the dir and a stale reference to a now-undeclared resource breaks the plan.
+func TestGcpPrepareRemovesStaleOutputs(t *testing.T) {
+	g := NewGenerator()
+	workDir := t.TempDir()
+
+	// A stale file from a previous generate of another profile.
+	if err := os.WriteFile(filepath.Join(workDir, "gothic_domain_outputs.tf.json"), []byte(`{"output":{}}`), 0644); err != nil {
+		t.Fatalf("seeding the stale file: %v", err)
+	}
+
+	params := gcpParams(workDir)
+	params.Serving = config.GCPCDNWithLoadBalancer
+	if err := g.Prepare(workDir, params); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "gothic_domain_outputs.tf.json")); !os.IsNotExist(err) {
+		t.Error("stale gothic_domain_outputs.tf.json must be removed by Prepare")
+	}
+
+	// User infra files are never touched by the cleanup.
+	workDir = t.TempDir()
+	infra := filepath.Join(workDir, "infra")
+	if err := os.MkdirAll(infra, 0755); err != nil {
+		t.Fatalf("mkdir infra: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(infra, "extra.tf.json"), []byte(`{"resource":{}}`), 0644); err != nil {
+		t.Fatalf("seeding infra: %v", err)
+	}
+	params = gcpParams(workDir)
+	params.InfraDir = infra
+	if err := g.Prepare(workDir, params); err != nil {
+		t.Fatalf("Prepare with infra: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "extra.tf.json")); err != nil {
+		t.Error("user infra file must survive the cleanup")
+	}
+}
+
+// TestGcpPrepareRequiresRegion pins the fail-fast on a missing region.
 func TestGcpPrepareRequiresRegion(t *testing.T) {
 	g := NewGenerator()
 	workDir := t.TempDir()
