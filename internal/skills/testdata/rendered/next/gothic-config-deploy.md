@@ -4,11 +4,12 @@ The project is configured by a type-safe Go file, `gothic.config.go`, at the
 project root, a `gothic.Config` value from `github.com/gothicframework/core/config`
 (aliased `gothic`). Runtime and cache settings live under `Config.Runtime`;
 deploy settings under `Config.Deploy`. `main.go` mounts the runtime and
-registers routes; `gothic deploy` ships the whole thing to AWS.
+registers routes; `gothic deploy` ships the project to the target cloud (AWS,
+GCP) or builds the self-hosted server binary (Binary).
 
 **Section map:** the project config (schema, main.go wiring, parse
 contract, GOTHIC_MODE=dev) → ENV and secret sources → lifecycle hooks →
-Deploy (AWS, then GCP) → CAN/CANNOT → pitfalls.
+Deploy (Target: AWS, then GCP, then Binary) → CAN/CANNOT → pitfalls.
 
 ## Project lifecycle: init, migrate, dev, deploy
 
@@ -83,10 +84,10 @@ IN_MEMORY store (LRU eviction; a high-cardinality ISR site should run
 REDIS with `maxmemory` + `allkeys-lru` instead of an unbounded local
 store), and `CacheFilesPath` sets the `LOCAL_FILES` store directory.
 
-`ServeStaticFiles`: `CDN` (do not serve `/public/*` in prod: the
-CDN/object store does; still disk-served in dev), `DISK` (serve `./public`
-from disk everywhere), `EMBEDDED` (bake `./public` into the binary via
-`go:embed`: one self-contained binary for self-hosted containers/VMs).
+`ServeStaticFiles`: `CDN` (the provider's storage serves `/public/*`; dev
+still disk-serves), `DISK` (serve `./public` from disk everywhere),
+`EMBEDDED` (bake `./public` into the binary via `go:embed`: one
+self-contained binary for self-hosted containers/VMs).
 
 ### main.go wiring
 
@@ -105,10 +106,12 @@ In the layout `<head>`: `@gothicComponents.Styles()` and
 runtime in one middleware. Setup (once):
 
 1. Builds a private chi mux and mounts:
-   - **`/public/*`** is served per `ServeStaticFiles`: `CDN` keeps prod from
-     serving them (the CDN/object store does; dev still disk-serves),
-     `DISK` serves from disk everywhere, `EMBEDDED` serves from a `go:embed`
-     of `public/` generated as `gothic_embed.go` (one self-contained binary).
+   - **`/public/*`** is served per `ServeStaticFiles`: `CDN` hands the
+     files to the provider's storage (on AWS prod nothing is served
+     locally, CloudFront/S3 do; on the GCP CDN profile the app streams
+     the private GCS bucket; dev still disk-serves), `DISK` serves from
+     disk everywhere, `EMBEDDED` serves from a `go:embed` of `public/`
+     generated as `gothic_embed.go` (one self-contained binary).
    - **`/optimizedImage/{name}/{extension}`**: the `OptimizedImage`
      endpoint (needs its own chi mux so `chi.URLParam` works).
    - **`/_gothic/*`**: the 5 embedded runtime assets (core js/wasm/boot/exec
@@ -134,10 +137,14 @@ CLI tooling parses `gothic.config.go` with `go/parser`, **no type checker**:
 - An **unknown ENV builder is a hard parse error** (e.g. `gothic.Secret(...)`
   aborts the load): valid builders are `gothic.Env`, `gothic.SSMParam`,
   `gothic.SecretsManager` (+ chained `.Get`).
-- The `Provider` selector is read by trailing identifier name: `gothic.AWS`
-  is the only accepted value; `gothic.GCP` is a hard parse error naming the
-  valid providers, and a non-identifier expression silently falls back to
-  AWS.
+- `Deploy.Target` is read by trailing identifier name: `gothic.AWS` (the
+  default), `gothic.GCP`, or `gothic.Binary`; anything else is a hard parse
+  error naming the three, and a non-identifier expression falls back to AWS.
+  The old `Deploy.Provider` field name is a hard parse error telling you it
+  was renamed to `Target` (the value, e.g. `gothic.GCP`, stays the same).
+- `Providers.Serving` on GCP is read by identifier too: `gothic.GCPCloudRunBasic`
+  or `gothic.GCPCDNWithLoadBalancer`; anything else is a hard parse error
+  naming the two.
 - The config literal must be `var Config = ...{}`; `GoModName` is never
   declared here: it is read from `go.mod`.
 
@@ -194,8 +201,8 @@ ENV: map[string]gothic.EnvValue{
 
 These are the only builder forms the parser accepts: anything else is a
 hard parse error (see the parse contract above). The three non-literal
-sources are AWS-side: a GCP stage resolves `gothic.Env("literal")` only
-(see Deploy → GCP).
+sources are cloud-side: a GCP stage resolves `gothic.Env("literal")` only
+(see Deploy → GCP); the Binary target declares no stages at all.
 
 ## Lifecycle hooks
 
@@ -204,7 +211,9 @@ Two optional top-level functions in `gothic.config.go` run around a deploy:
 error aborts the deploy) and `AfterDeploy` (runs with the stack outputs
 populated in `gctx.Outputs`). Hooks run out-of-process via the
 `GOTHIC_CONTEXT` environment variable; `--action delete` runs none;
-undeclared hooks are no-ops.
+undeclared hooks are no-ops. The Binary target fires both hooks around the
+server build too (its `gctx.Outputs` carry `binary_path` and the static
+mode).
 
 ```go
 // gothic.config.go (both optional)
@@ -219,14 +228,23 @@ func AfterDeploy(ctx context.Context, gctx *gothic.GothicContext) error {
 
 ## Deploy
 
-`Deploy.Provider` selects the cloud: **omitted = AWS** (the enum zero
-value); `gothic.GCP` selects Google Cloud Platform (see GCP below for its
-status). The same command runs either provider:
+`Deploy.Target` selects where a deploy lands: **omitted = AWS** (the enum
+zero value), `gothic.GCP` the Google Cloud engine, `gothic.Binary` the
+self-hosted server build. Each target reads its own block under
+`Providers`; pointing `Target` at a cloud with no declared block fails the
+config load with an error naming both fields. Declare more than one block
+and switch `Target` between them to deploy the same app to different
+clouds. The same command runs every target:
 
 ```bash
-gothic deploy --action deploy --stage dev   # provision / update
-gothic deploy --action delete --stage dev   # tear the whole stack down
+gothic deploy --action deploy --stage dev   # provision / update / build
+gothic deploy --action delete --stage dev   # tear the stack down (Binary: nothing to destroy)
 ```
+
+One validation runs at config load for every target, before any deploy
+touches a cloud: the Runtime cache and static-serving choices must be
+deliverable where they land (the per-target rules below; a violation is a
+load error naming the rule, and the deploy never downgrades silently).
 
 ### AWS
 
@@ -240,8 +258,8 @@ cache (`/*`).
 
 ```
 viewer ──► CloudFront
-             /public/*  ──► S3 bucket (Origin Access Control)
-             everything ──► Lambda Function URL (container, IAM-auth + SigV4 from CloudFront)
+              /public/*  ──► S3 bucket (Origin Access Control)
+              everything ──► Lambda Function URL (container, IAM-auth + SigV4 from CloudFront)
 ```
 
 - App routes → a container **Lambda** behind a **Function URL**, fronted by
@@ -250,12 +268,15 @@ viewer ──► CloudFront
 - `/public/*` → **S3** via OAC. `/_gothic/*` (WASM runtime assets) and
   `/optimizedImage/*` → the Lambda.
 - Optional custom domain → CloudFront alias + ACM certificate in us-east-1.
+- The cache is the CDN itself: `CacheStrategy` must stay
+  `gothic.CACHE_CONTROL_HEADERS` (Lambda instances are ephemeral, so
+  per-instance stores diverge, and the stack provisions AWS services only).
 
 #### The `Deploy` block (AWS)
 
 ```go
 Deploy: &gothic.DeployConfig{
-    Provider: gothic.AWS, // selector; omitted = AWS
+    Target: gothic.AWS, // selector; omitted = AWS
     Providers: gothic.Providers{
         AWS: gothic.AWSProvider{
             ServerMemory:  512,       // Lambda memory (MB)
@@ -330,24 +351,26 @@ CloudFront invalidation clears the edge, never the browser), and a wrong
 asset path answers **403, not 404** (OAC grants GetObject, not
 ListBucket).
 
-#### `infra/`: add your own AWS resources
+#### `infra/`: add your own cloud resources
 
 Drop top-level `.tf` (HCL) or `.tf.json` files into an `infra/` folder at
 the project root: they merge flat into the SAME OpenTofu module and state as
 the Gothic stack: one plan/apply, and `--action delete` tears them down too.
+This works on AWS and GCP alike.
 
 - Only top-level files are merged; subfolders/READMEs ignored. A file whose
   base name collides with a Gothic-generated file (`resources.tf.json`,
   `main.tf.json`, `variables.tf.json`, `outputs.tf.json`,
-  `gothic_outputs.tf.json`) is **rejected**: rename it.
-- Reference the Gothic stack only through the stable **`local.gothic_*`
-  contract**: `gothic_lambda_role_{name,arn}`,
+  `gothic_outputs.tf.json`, ...) is **rejected**: rename it.
+- Reference the Gothic stack only through the stable **`local.gothic_*` /
+  `gothic_*` locals contract** (AWS: `gothic_lambda_role_{name,arn}`,
   `gothic_lambda_function_{name,arn}`, `gothic_s3_bucket_{name,arn}`,
-  `gothic_cloudfront_distribution_id`, `gothic_cloudfront_domain_name`,
-  never internal resource addresses.
+  `gothic_cloudfront_distribution_id`, `gothic_cloudfront_domain_name`;
+  GCP: `gothic_service_name`, `gothic_service_url`,
+  `gothic_bucket_name`), never internal resource addresses.
 - Name resources with `${var.project_name}` / `${var.stage}` so stages don't
-  collide. The Lambda's execution role already holds its credentials: the
-  AWS SDK needs no keys.
+  collide. The app's execution identity already holds its credentials: the
+  cloud SDK needs no keys.
 
 #### Naming and stage rules (AWS)
 
@@ -362,31 +385,43 @@ underscores.
 
 ### GCP
 
-The GCP engine is wired end-to-end: a Cloud Run service, an Artifact
-Registry (GAR) repository, a GCS asset bucket, and a GCS OpenTofu state
-bucket. **But the config front door is closed: the parser accepts only
-`gothic.AWS` today**. `Provider: gothic.GCP` aborts the load with
-`unknown deploy provider "GCP" at gothic.config.go:N: valid providers are
-gothic.AWS`, and a bare `GCP:` key inside `Providers{}` is silently ignored
-(only the `AWS` key is extracted). The stage-declaration check in
-`gothic deploy` likewise reads `Providers.AWS.Stages`. The block below is
-the shape the engine and types define; deploy on AWS until the parser
-accepts the selector.
+The GCP engine deploys to Google Cloud Run through the user's gcloud
+credentials + an OpenTofu stack. The stack provisions **GCP services only**:
+the deploy never wires a third-party cache or storage (no Memorystore, no
+external Redis, no third-party CDN). The cloud's own centralized cache is
+Cloud CDN, on the CDN profile below; per-instance memory is the accepted
+basic-profile cache. `gothic.REDIS` on GCP is a config-load error naming
+that rule.
+
+Two serving profiles exist under `Deploy.Providers.GCP.Serving`:
+
+| Serving | Edge in front | Cache that works | Static files | Custom domain | Fixed cost |
+|---|---|---|---|---|---|
+| `gothic.GCPCloudRunBasic` (default) | none: the run.app URL | `gothic.IN_MEMORY` only (per instance: each starts empty, a deploy replaces all of them) | `gothic.DISK` or `gothic.EMBEDDED` (the container serves `./public`) | optional (a stage without one serves at run.app) | ~zero (idle Cloud Run) |
+| `gothic.GCPCDNWithLoadBalancer` | global external Application Load Balancer + Cloud CDN | `gothic.CACHE_CONTROL_HEADERS` only (the origin's headers drive the edge) | `gothic.CDN` only (a private GCS bucket streamed by the app) | REQUIRED on every stage (the managed certificate has nothing to issue for a run.app URL) | ~US$ 18.25/month for the forwarding rule + ~US$ 0.008/GiB cache fill |
 
 #### Architecture (GCP)
 
-- App routes → a **Cloud Run** service running the container (memory,
-  timeout, concurrency use Cloud Run's service defaults; the container maps
-  HTTP port 8080, the Cloud Run `$PORT` contract).
+- App routes → a **Cloud Run** service running the container (the container
+  maps HTTP port 8080, the Cloud Run `$PORT` contract).
 - The image lives in **GAR** (`<region>-docker.pkg.dev/<project>/<repo>:<tag>`),
   pushed through the user's gcloud credentials.
-- `/public/*` → a **GCS** bucket (STANDARD class), served directly or via
-  Cloud CDN (**no CloudFront equivalent**): GCS objects are immutable and a
-  new deploy overwrites the keys, so there are no cache invalidations; the
-  upload sets `Content-Type` and `Cache-Control` per file.
-- The runtime learns its provider from an injected
-  `GOTHIC_PROVIDER=GCP` container env var (the same marker AWS sets to
-  `AWS`).
+- **Basic profile:** the container serves `/public/*` from disk (DISK) or
+  its embedded FS (EMBEDDED). No bucket exists: the stack is just the
+  service + the allUsers invoker, the deploy skips asset sync, and it warns
+  that the cache is per instance (hint: bound it with
+  `Runtime.CacheConfig.MaxEntries`).
+- **CDN profile:** a private **GCS** bucket (STANDARD) holds the assets;
+  the app streams them on `/public/*` (content-negotiated br/gzip,
+  immutable caching for images/media, `max-age=86400 +
+  stale-while-revalidate` for the rest, ETag/Last-Modified passthrough,
+  path traversal refused). The app's service account has objectViewer ONLY
+  on its own bucket (a metadata-server token; no key file is ever born),
+  and ONLY the load balancer's service agent may invoke the service: the
+  run.app URL serves no anonymous traffic, everything arrives through the
+  edge.
+- The runtime learns its provider from an injected `GOTHIC_PROVIDER=GCP`
+  container env var (the same marker AWS sets to `AWS`).
 - Auth is **ADC + the gcloud CLI** (no AWS-style profile): the user needs
   gcloud installed and authenticated
   (`gcloud auth application-default login`); the deploy fails fast with a
@@ -396,14 +431,19 @@ accepts the selector.
 
 ```go
 Deploy: &gothic.DeployConfig{
-    Provider: gothic.GCP,
+    Target: gothic.GCP,
     Providers: gothic.Providers{
         GCP: gothic.GCPProvider{
-            Project: "my-app-prod",        // GCP project ID
-            Region:  "southamerica-east1", // required
+            Project:       "my-app-prod",             // GCP project ID
+            Region:        "southamerica-east1",       // required
+            Serving:       gothic.GCPCloudRunBasic,    // or gothic.GCPCDNWithLoadBalancer
+            ServerMemory:  1024,                       // MiB; 0 = platform minimum 512
+            ServerCPUs:    2,                          // vCPUs; 0 = platform minimum 1
+            ServerTimeout: 30,                         // s; 0 = platform minimum 60
+            DNSZone:       "example-com",              // optional; see Custom domain + DNS
             Stages: map[string]gothic.GCPStage{
                 "dev": {
-                    CustomDomain: gothic.Env("app.example.com"), // optional
+                    CustomDomain: gothic.Env("app.example.com"), // required on EVERY stage with the CDN profile
                     ENV: map[string]gothic.EnvValue{
                         "TABLE_NAME": gothic.Env("my-app-dev-items"), // raw literals ONLY
                     },
@@ -414,10 +454,12 @@ Deploy: &gothic.DeployConfig{
 },
 ```
 
-`GCPProvider` carries `Project`, `Region`, `Stages` and a `CDN` field
-(its zero value mirrors the AWS default: all query params, no cookies, no
-headers). None of the GCP subtree is parsed today; see the status note
-above.
+The three `Server*` fields are written explicitly into the stack either
+way: the zero value means the platform minimum (512 MiB, 1 vCPU, 60 s),
+never a silent platform default. Cloud Run ties bigger CPU tiers to bigger
+memory tiers, so raise both together. `GCPProvider` also carries a `CDN`
+field (its zero value mirrors the AWS default: all query params, no
+cookies, no headers).
 
 #### ENV on GCP: raw literals only
 
@@ -434,22 +476,48 @@ ENV "API_KEY" uses a source GCP cannot resolve (only gothic.Env raw values are s
 The same restriction applies to `CustomDomain`
 (`CustomDomain "custom_domain" uses a source GCP cannot resolve …`).
 
-#### Custom domain (GCP)
+#### Custom domain + DNS on GCP
 
-Set `CustomDomain` → a **Cloud Run domain mapping** serves it with a
-Google-managed TLS certificate, provisioned automatically once the domain
-is verified (the user points DNS at the emitted record). GCP has no
-`HostedZoneId`/`CertificateArn`/`WafArn` equivalents: Cloud Armor security
-policies attach via user `infra/` files.
+- **Basic profile:** `CustomDomain` → a **Cloud Run domain mapping** serves
+  it with a Google-managed TLS certificate, provisioned automatically once
+  the domain is verified; the deploy prints the DNS record to create.
+- **CDN profile:** no domain mapping exists; the Google-managed
+  certificate is issued for the stage domain and DNS points at the load
+  balancer's reserved IP (the stack prints `lb_ip` as an output).
+- **`DNSZone`** names a PRE-EXISTING Cloud DNS managed zone in the project
+  (e.g. `"example-com"`): when it is set and the stage declares a
+  `CustomDomain`, the deploy writes the serving record itself (an A record
+  at the LB IP on the CDN profile; on basic, the apex A/AAAA records or the
+  `ghs.googlehosted.com.` CNAME, chosen against the zone's real dns_name)
+  and `--action delete` destroys it again. The zone is the user's: the
+  stack never creates a zone and never touches nameservers. Leave
+  `DNSZone` empty when DNS lives outside Cloud DNS: the stack then writes
+  no records at all and the stage outputs tell what to point where.
+- Cloud Armor security policies attach via user `infra/` files (no
+  `WafArn` equivalent).
+
+#### Invalidations and cost (GCP CDN profile)
+
+The CDN profile invalidates for real: at the end of every deploy the CLI
+runs `gcloud compute url-maps invalidate-cdn-cache <url_map> --path=/*`, so
+changed assets and ISR pages appear at the edge immediately. The deploy
+also prints the profile's fixed costs and how to tear them down: the
+forwarding rule bills ~US$ 18.25/month just standing, plus ~US$ 0.008 per
+GiB of cache fill. Test, then `--action delete`.
 
 #### What a GCP deploy generates
 
 Resources are generated per stage because the container env list depends on
-the stage's ENV entries: the Cloud Run service (concurrency 100), the GCS
-asset bucket, and, when the stage declares a custom domain, the domain
-mapping (gated on a plan-time boolean). The stack re-exports its key
-attributes under stable `gothic_*` locals for user `infra/` files:
-`gothic_service_name`, `gothic_service_url`, `gothic_bucket_name`.
+the stage's ENV entries. The basic profile generates the Cloud Run service
+(concurrency 100) + the allUsers invoker (+ the domain mapping when the
+stage declares a domain). The CDN profile adds the full edge: the private
+bucket, the app service account (bucket reader only), the serverless NEG,
+the backend service with Cloud CDN (`cache_mode USE_ORIGIN_HEADERS`), the
+url map, the managed certificate, the HTTPS proxy, the reserved IP, and
+the forwarding rule on 443. The stack re-exports its key attributes under
+stable `gothic_*` locals for user `infra/` files: `gothic_service_name`,
+`gothic_service_url`, and, on the CDN profile, `gothic_bucket_name`; the
+CDN outputs add `lb_ip` and `cdn_url_map_name`.
 
 #### Naming and state (GCP)
 
@@ -458,7 +526,38 @@ GAR repository, GCS asset bucket, and Cloud Run service are named
 down deletes only its own image repo). The OpenTofu state bucket is
 `project-state-suffix`, shared across every stage of the project, and is
 created automatically when absent before `tofu init` (the GCS backend
-expects it to exist).
+expects it to exist). `--action delete` leaves two remnants behind: the
+state bucket and the stage's GAR repo. Remove them by hand when retiring
+the whole project (`gcloud storage rm -r gs://<bucket>` and
+`gcloud artifacts repositories delete <repo> --location=<region>`).
+
+### Binary (self-hosted)
+
+`Target: gothic.Binary` touches no cloud and keeps no state: the deploy
+builds the front-end assets, fires `BeforeDeploy`, then compiles the
+project's server binary at `.gothicCli/bin/gothic-server` (GOWORK=off, so
+your `go.mod` pins decide the library versions it carries), fires
+`AfterDeploy` (`gctx.Outputs` carry `binary_path` and the static mode), and
+prints the hosting instructions the config implies. It is your box:
+
+- **Every cache strategy is allowed** (per-process memory, disk
+  `LOCAL_FILES`, header-only, or REDIS pointed at the Redis of your own
+  server through `CacheConfig.RedisURL`; the URL is a credential and is
+  never printed).
+- **Static files must be `gothic.EMBEDDED`** (the binary carries
+  `/public/*` inside via `go:embed`: copy this ONE file to the server) **or
+  `gothic.DISK`** (copy the binary AND the `./public` folder next to it).
+  `gothic.CDN` is rejected at config load: a managed provider CDN does not
+  exist on your own server.
+- Run it with `HTTP_LISTEN_ADDR=:8080 ./gothic-server` (binds `:80` when
+  unset, which fails as non-root).
+- `--action delete` prints "Nothing to destroy: the Binary target
+  provisions no cloud resources" (the binary is the whole deliverable), and
+  the hooks still run around a deploy.
+
+This is the "bring your own server" path (a VPS, DigitalOcean, any box
+running Linux): the deploy builds, you copy the deliverable it names, and
+you run it under your own supervisor of choice.
 
 ## What the agent CAN do
 
@@ -469,23 +568,28 @@ expects it to exist).
 - Pick `CDN`/`DISK`/`EMBEDDED` static serving: `EMBEDDED` for a single
   self-hosted binary.
 - Source ENV values from env/SSM/Secrets Manager, including JSON-keyed
-  secret fields via `.Get`.
+  secret fields via `.Get` (AWS stages; GCP/Binary take raw literals).
 - Declare `BeforeDeploy`/`AfterDeploy` hooks (exact signatures above) to
   validate or consume stack outputs.
 - Suggest the Gothic VS Code extension (`gothicframework-vscode`): templ
   formatting + generated files hidden.
 - Run `gothic deploy` / `gothic delete` per declared stage; wire stages with
-  per-stage ENV, domains, and WAF.
-- Configure Lambda memory/timeout, region, and the local AWS profile.
-- Tune the CloudFront cache key/forwarding per field with the four
-  `AllowRule` builders.
-- Attach a custom domain (managed cert via `CustomDomain`+`HostedZoneId`, or
-  existing `CertificateArn`).
-- Add AWS resources via `infra/` and grant the app's Lambda role policies
-  on them.
-- Explain the GCP provider's shape (Cloud Run/GAR/GCS, domain mapping,
-  raw-literal ENV rule) and its status, per the status note that opens the
-  GCP section.
+  per-stage ENV and domains (AWS also: WAF, certificates).
+- Configure Lambda memory/timeout, region, and the local AWS profile; tune
+  the CloudFront cache key/forwarding per field with the four `AllowRule`
+  builders; attach a custom domain (managed cert via
+  `CustomDomain`+`HostedZoneId`, or existing `CertificateArn`).
+- Configure the GCP engine: the two serving profiles
+  (`gothic.GCPCloudRunBasic`, `gothic.GCPCDNWithLoadBalancer`), the
+  `ServerMemory`/`ServerCPUs`/`ServerTimeout` limits, `DNSZone` for
+  record-writing into a pre-existing Cloud DNS zone, per-stage
+  `CustomDomain` + raw ENV, and the `infra/` locals contract.
+- Deploy the Binary target to build the self-hosted server binary and get
+  the hosting instructions the config implies.
+- Add cloud resources via `infra/` and grant the app's execution identity
+  policies on them.
+- Explain the validation matrix (which cache/static choices are deliverable
+  per target and profile) and the pitfalls below.
 
 ## What the agent CANNOT do
 
@@ -503,8 +607,30 @@ expects it to exist).
 - Use a v2 `gothic-config.json` instead of the Go config: run
   `gothic migrate-v3` (a present `.json` alongside a `.go` config is
   ignored; a `.json` alone is an error).
-- Deploy to an undeclared stage, or use a stage name with
+- Deploy to an undeclared stage (AWS/GCP), or use a stage name with
   dashes/underscores.
+- Point `Deploy.Target` at a cloud with no declared `Providers` block: the
+  config load fails naming both fields.
+- Use the old `Deploy.Provider` field name: a hard parse error names the
+  rename to `Target`.
+- Run `gothic.REDIS` on AWS or GCP: both are config-load errors (AWS caches
+  at CloudFront only; GCP provisions GCP services only). On Binary, REDIS
+  requires `CacheConfig.RedisURL`.
+- Serve `/public/*` from `gothic.CDN` on the GCP basic profile (error:
+  there is no CDN in front; use `DISK`/`EMBEDDED`), serve `DISK`/`EMBEDDED`
+  on the GCP CDN profile (error: the private bucket streams), or serve
+  `CDN` on Binary (error: no managed CDN on your own server).
+- Run the GCP CDN profile with a stage missing `CustomDomain`: the config
+  load fails naming the stage.
+- Cache on the GCP basic profile with anything but `gothic.IN_MEMORY`, or
+  on the GCP CDN profile with anything but
+  `gothic.CACHE_CONTROL_HEADERS`: config-load errors naming the rule.
+- Source GCP stage values (ENV or `CustomDomain`) from SSM/Secrets
+  Manager: the GCP deploy fails loudly; only raw `gothic.Env` literals
+  resolve.
+- Expect the Binary target to provision anything on your server (no Docker
+  install, no service unit, no reverse proxy): it builds the deliverable
+  and prints instructions; running it is yours.
 - Run `--action delete` against a stage without the developer's explicit
   go-ahead in the conversation: delete is permissive by design (it tears
   the stage down with a warning only), so the confirmation is human, not
@@ -515,17 +641,10 @@ expects it to exist).
   put resources in `infra/`.
 - Reference Gothic's internal OpenTofu resource addresses from `infra/`:
   use the `local.gothic_*` / `gothic_*` locals contract.
-- Use a non-`AWS` provider: `gothic.AWS` is the only selector the parser
-  accepts (the status note that opens the GCP section covers why, and what
-  exists behind it).
-- Source GCP stage values (ENV or `CustomDomain`) from SSM/Secrets Manager: the GCP deploy fails loudly; only raw `gothic.Env` literals resolve.
-- Treat the scaffold's "single binary with Docker on any VPS" page as a
-  deploy command: there is no VPS/Docker target in `gothic deploy`;
-  `EMBEDDED` gives the self-contained binary and you run it yourself.
 - Delete the shared state bucket/lock table expecting only one stage to be
   affected: they are per-project.
 - Expect deploy hooks to run on `--action delete`: both hooks are
-  deploy-only.
+  deploy-only (Binary fires them around its build on a deploy action).
 
 ## Pitfalls
 
@@ -533,17 +652,29 @@ expects it to exist).
 |---|---|---|
 | A config field silently reads as its zero value | Non-literal expression in the literal (`go/parser`, no type checker) | Static literals + the three ENV builders only |
 | Config load aborts with a parse error | Unknown ENV builder (e.g. `gothic.Secret(...)`) | `gothic.Env` / `gothic.SSMParam` / `gothic.SecretsManager` (+ `.Get`) only |
-| Config load aborts with `unknown deploy provider "GCP" …` | The parser accepts only `gothic.AWS`: the GCP engine exists but no config can reach it | Deploy on AWS; treat GCP as engine-ready-but-unreachable |
-| A `GCP:` block inside `Providers{}` does nothing | Only the `AWS` key is extracted from `Providers{}` | No effect until the parser accepts the GCP selector |
-| Deploy lands on AWS unexpectedly | `Provider` omitted: AWS is the enum zero value | Set the selector explicitly |
+| Config load aborts with `Deploy.Provider was renamed to Deploy.Target in v4 ...` | The old field name is still in the config | Rename the field to `Target`; the value (e.g. `gothic.GCP`) stays the same |
+| Config load aborts with `unknown deploy target "..."` | The `Target` value is not one of the three | `gothic.AWS`, `gothic.GCP`, or `gothic.Binary` |
+| Config load aborts with `Deploy.Target selects gothic.X but no Deploy.Providers.X block is declared` | `Target` points at a cloud the file never declared | Declare the block, or point `Target` at a cloud you declared |
+| Deploy lands on AWS unexpectedly | `Target` omitted: AWS is the enum zero value | Set the selector explicitly |
+| Config load error: `AWS deploys cache at the CDN layer (CloudFront) only ...` | Any `CacheStrategy` but `CACHE_CONTROL_HEADERS` on AWS | AWS caches at CloudFront only: keep `gothic.CACHE_CONTROL_HEADERS` |
+| Config load error: `gothic.REDIS has no wired in-cloud home on GCP ...` | `REDIS` on GCP (no Memorystore/external Redis is provisioned) | `Serving gothic.GCPCDNWithLoadBalancer` + `CACHE_CONTROL_HEADERS` for edge caching, or basic + `IN_MEMORY` |
+| Config load error: `GCP Cloud Run basic serving caches per instance with gothic.IN_MEMORY ...` | A centralized `CacheStrategy` on the basic profile | The basic cache is per instance: `gothic.IN_MEMORY` (bound it with `CacheConfig.MaxEntries`) |
+| Config load error: `ServeStaticFiles gothic.CDN contradicts Serving gothic.GCPCloudRunBasic` | CDN statics with no CDN in front of the container | `gothic.DISK` or `gothic.EMBEDDED` on the basic profile |
+| Config load error: `Serving gothic.GCPCDNWithLoadBalancer caches at the Cloud CDN edge ...` | `CacheStrategy` is not `CACHE_CONTROL_HEADERS` on the CDN profile | The origin's headers drive the edge: keep `gothic.CACHE_CONTROL_HEADERS` |
+| Config load error: `ServeStaticFiles gothic.DISK contradicts Serving gothic.GCPCDNWithLoadBalancer` (or EMBEDDED) | Container-file serving on the CDN profile | `gothic.CDN` statics: the private bucket streams `/public/*` |
+| Config load error: `Serving gothic.GCPCDNWithLoadBalancer requires CustomDomain on every stage: stage "X" declares none` | A stage without a domain on the CDN profile | Add `CustomDomain` to every stage (or switch to the basic profile) |
+| Config load error: `ServeStaticFiles gothic.CDN is not deliverable on the Binary target` | CDN statics on self-hosting | `gothic.EMBEDDED` (one file) or `gothic.DISK` (binary + `./public`) |
+| Config load error: `gothic.REDIS on the Binary target needs a home` | REDIS without a URL on self-hosting | Set `CacheConfig.RedisURL` to the Redis of your own server |
 | Deploy-time error `ENV "K" uses a source GCP cannot resolve (only gothic.Env raw values are supported on GCP yet)` | `SSMParam`/`SecretsManager` in a GCP stage (ENV or `CustomDomain`) | `gothic.Env("literal")` only on GCP |
+| A GCP delete leaves the state bucket and GAR repo behind | GCP remote-state cleanup is not wired into delete (per-project state bucket, per-stage GAR repo) | Remove by hand: `gcloud storage rm -r gs://<bucket>` + `gcloud artifacts repositories delete <repo> --location=<region>` |
+| GCP CDN bill higher than expected | The forwarding rule bills ~US$ 18.25/month while standing, plus ~US$ 0.008/GiB cache fill | It is the CDN profile's fixed cost; the deploy prints it. Test, then `--action delete` |
 | Dev-only behaviors in prod (cache flush, `no-store`, disk serving) | `GOTHIC_MODE=dev` set in the environment | Dev-only: unset it; `hot-reload` sets it for you |
 | Dev session dies at bind (`address already in use`) or serves stale artifacts | A second `gothic hot-reload`: fixed ports are machine-shared | One session per machine; restart rules in `gothic-dev-mcp` |
 | Custom-domain deploy fails | Lowercase character in `HostedZoneId` (Route 53 IDs are all-uppercase) | Uppercase the ID, or reuse a cert via `CertificateArn` |
-| Deploy refused for a stage | Stage not declared in `Deploy.Providers.AWS.Stages`, or dashes/underscores in the name | Declare the stage; alphanumeric names only (`^[a-zA-Z0-9]+$`) |
+| Deploy refused for a stage | Stage not declared in the target's `Stages`, or dashes/underscores in the name | Declare the stage; alphanumeric names only (`^[a-zA-Z0-9]+$`) |
 | Deploy-time rejection of the CDN block | `AllowAll()`/`AllowAllExcept()` on `Headers` (cache-policy limit) | `Headers` accept only `AllowNone()`/`Allow(...)` |
 | HTTP 403 from the origin after a cache tweak | `Host`/`Authorization` forwarded, which breaks the OAC SigV4 signature | Never allow either on the server behavior |
-| Deploy warns about `EMBEDDED` | `EMBEDDED` bakes `./public` into the Lambda although CloudFront/S3 serve `/public/*` | Warn-only: use `EMBEDDED` for self-hosting, `CDN` on AWS |
+| Deploy warns about `EMBEDDED` on AWS | `EMBEDDED` bakes `./public` into the Lambda although CloudFront/S3 serve `/public/*` | Warn-only: use `EMBEDDED` for self-hosting, `CDN` on AWS |
 | Other stages orphaned / state gone | Shared state bucket or lock table deleted (per-project) | Never delete `project-state-suffix`/`project-lock-suffix` for a one-stage effect |
 | Hooks never ran | `--action delete` runs no hooks (deploy-only) | Validate/consume outputs on a deploy action |
 | `infra/` file rejected | Base name collides with a Gothic-generated file | Rename it; only top-level files merge |
