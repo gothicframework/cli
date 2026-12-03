@@ -331,6 +331,9 @@ func TestGcpDomainMappingGatedOnCustomDomain(t *testing.T) {
 			t.Errorf("gothic_domain_outputs.tf.json missing output %s", name)
 		}
 	}
+	if got := domOutputs["custom_domain_record_data"].(map[string]any)["value"]; got != "${one(google_cloud_run_domain_mapping.main[*].status[0].resource_records[0].rrdata)}" {
+		t.Errorf("custom_domain_record_data = %v, want the resource_records rrdata reference", got)
+	}
 
 	// Without a CustomDomain: no mapping resource + gate false.
 	workDir = t.TempDir()

@@ -452,8 +452,10 @@ func WriteGcpDomainOutputs(workDir string, enableDomainMapping bool) error {
 			"custom_domain_record_name": map[string]any{
 				"value": "${one(google_cloud_run_domain_mapping.main[*].status[0].resource_records[0].name)}",
 			},
+			// The rrdata lives inside status.resource_records (the Cloud Run
+			// API shape the provider mirrors: {name, rrdata, type} entries).
 			"custom_domain_record_data": map[string]any{
-				"value": "${one(google_cloud_run_domain_mapping.main[*].status[0].rrdata[0])}",
+				"value": "${one(google_cloud_run_domain_mapping.main[*].status[0].resource_records[0].rrdata)}",
 			},
 		},
 	})
