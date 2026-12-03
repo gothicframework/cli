@@ -226,13 +226,17 @@ func addGcpCdnStack(resources map[string]interface{}) {
 	}
 	// Global backend service with the CDN enabled; the origin (the app)
 	// dictates what the edge caches through its Cache-Control headers.
+	// signed_url_cache_max_age_sec is declared explicitly (0, the default):
+	// the provider requires one of it or cache_key_policy when cdn_policy
+	// is present, and signed URLs are not in use here.
 	resources["google_compute_backend_service"] = map[string]interface{}{
 		"main": map[string]interface{}{
 			"name":      "${var.service_name}-backend",
 			"protocol":  "HTTPS",
 			"enable_cdn": true,
 			"cdn_policy": map[string]interface{}{
-				"cache_mode": "USE_ORIGIN_HEADERS",
+				"cache_mode":                   "USE_ORIGIN_HEADERS",
+				"signed_url_cache_max_age_sec": 0,
 			},
 			"backend": []interface{}{
 				map[string]interface{}{

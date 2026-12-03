@@ -206,6 +206,9 @@ func TestGcpCDNProfileGeneratesEdgeStack(t *testing.T) {
 	if policy["cache_mode"] != "USE_ORIGIN_HEADERS" {
 		t.Errorf("cdn_policy.cache_mode = %v, want USE_ORIGIN_HEADERS", policy["cache_mode"])
 	}
+	if got, ok := policy["signed_url_cache_max_age_sec"]; !ok || got != float64(0) {
+		t.Errorf("cdn_policy.signed_url_cache_max_age_sec = %v, want the explicit 0 (the provider requires one of it or cache_key_policy)", got)
+	}
 	// The certificate is issued for the stage's domain value.
 	cert := res["google_compute_managed_ssl_certificate"].(map[string]any)["main"].(map[string]any)
 	domains := cert["managed"].(map[string]any)["domains"].([]interface{})
@@ -229,6 +232,11 @@ func TestGcpCDNProfileGeneratesEdgeStack(t *testing.T) {
 	// on the certificate, and DNS points at the reserved IP.
 	if _, ok := res["google_cloud_run_domain_mapping"]; ok {
 		t.Error("CDN profile must not generate a Cloud Run domain mapping")
+	}
+	// The mapping-referencing outputs are likewise absent (they would point at
+	// a never-generated resource and fail tofu's static validation).
+	if _, err := os.Stat(filepath.Join(workDir, "gothic_domain_outputs.tf.json")); !os.IsNotExist(err) {
+		t.Error("gothic_domain_outputs.tf.json must be absent on the CDN profile")
 	}
 
 	// The data source carrying the project number exists.

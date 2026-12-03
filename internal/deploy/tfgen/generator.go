@@ -186,9 +186,11 @@ func (g *Generator) prepareGcp(workDir string, params TfGenParams) error {
 		return err
 	}
 	// The domain outputs reference the domain-mapping resource, which only
-	// exists when the stage declares a CustomDomain; tofu validates resource
-	// references statically, so they are generated conditionally.
-	if err := WriteGcpDomainOutputs(workDir, enableDomainMapping); err != nil {
+	// exists on the basic profile when the stage declares a CustomDomain (the
+	// CDN profile maps no domain: it lives on the load balancer's managed
+	// certificate, and the CDN outputs carry lb_ip instead); tofu validates
+	// resource references statically, so they are generated conditionally.
+	if err := WriteGcpDomainOutputs(workDir, enableDomainMapping && params.Serving == config.GCPCloudRunBasic); err != nil {
 		return err
 	}
 	// User infra is merged LAST so the collision guard sees the full set of
