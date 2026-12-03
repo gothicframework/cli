@@ -221,6 +221,12 @@ func (e *DockerEngine) BuildImage(ctx context.Context, projectRoot, dockerfilePa
 		Tags:       []string{imageName + ":" + tag},
 		Dockerfile: "Dockerfile",
 		Remove:     true,
+		// Host network for the build steps: on machines whose DNS resolver
+		// lives on loopback (systemd-resolved is the common case) the default
+		// bridge cannot resolve any name, and every module/toolchain download
+		// inside the build strands with a DNS timeout. The build shares the
+		// host's own resolvers, which is what the user's terminal would use.
+		NetworkMode: "host",
 	})
 	if err != nil {
 		return fmt.Errorf("starting image build: %w", err)
