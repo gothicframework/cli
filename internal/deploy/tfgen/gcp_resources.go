@@ -76,7 +76,9 @@ func GcpResources(params TfGenParams) map[string]interface{} {
 	// Custom domain: the Cloud Run domain mapping provisions the Google-managed
 	// TLS certificate (the user points DNS at the emitted record). Gated on the
 	// plan-time enable_domain_mapping boolean; the domain VALUE is resolved into
-	// local.custom_domain by env resolution.
+	// local.custom_domain by env resolution. spec.route_name is the NAME of the
+	// Cloud Run service the mapping applies to (the provider requires it; the
+	// status URL and the DNS records come back in the mapping's status).
 	if params.CustomDomain != nil {
 		resources["google_cloud_run_domain_mapping"] = map[string]interface{}{
 			"main": map[string]interface{}{
@@ -84,7 +86,7 @@ func GcpResources(params TfGenParams) map[string]interface{} {
 				"location": "${var.region}",
 				"name":     "${local.custom_domain}",
 				"spec": map[string]interface{}{
-					"route_record_name": "${google_cloud_run_service.main.status[0].url}",
+					"route_name": "${google_cloud_run_service.main.name}",
 				},
 			},
 		}

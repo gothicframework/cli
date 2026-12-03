@@ -308,6 +308,10 @@ func TestGcpDomainMappingGatedOnCustomDomain(t *testing.T) {
 	if _, ok := res["resource"].(map[string]any)["google_cloud_run_domain_mapping"]; !ok {
 		t.Error("domain mapping resource missing when CustomDomain is set")
 	}
+	mapping := res["resource"].(map[string]any)["google_cloud_run_domain_mapping"].(map[string]any)["main"].(map[string]any)
+	if got := mapping["spec"].(map[string]any)["route_name"]; got != "${google_cloud_run_service.main.name}" {
+		t.Errorf("domain mapping spec.route_name = %v, want the service name reference", got)
+	}
 	vars := readJSONFile(t, filepath.Join(workDir, "gothic_vars.auto.tfvars.json"))
 	if vars["enable_domain_mapping"] != true {
 		t.Errorf("enable_domain_mapping = %v, want true", vars["enable_domain_mapping"])
