@@ -247,6 +247,48 @@ func TestGcpCDNProfileGeneratesEdgeStack(t *testing.T) {
 	}
 }
 
+// TestGcpServerLimitsExplicitMinimum verifies the container limits are always
+// written: the platform minimum when the config leaves them at zero, and the
+// configured values when present.
+func TestGcpServerLimitsExplicitMinimum(t *testing.T) {
+	workDir := t.TempDir()
+	params := gcpParams(workDir)
+	if err := WriteGcpResources(workDir, params); err != nil {
+		t.Fatalf("WriteGcpResources: %v", err)
+	}
+	res := readJSONFile(t, filepath.Join(workDir, "resources.tf.json"))
+	spec := res["resource"].(map[string]any)["google_cloud_run_service"].(map[string]any)["main"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	if got := spec["timeout_seconds"].(float64); got != 60 {
+		t.Errorf("timeout_seconds = %v, want the 60 s minimum", got)
+	}
+	limits := spec["containers"].([]interface{})[0].(map[string]any)["resources"].(map[string]any)["limits"].(map[string]any)
+	if limits["memory"] != "512Mi" {
+		t.Errorf("memory limit = %v, want 512Mi", limits["memory"])
+	}
+	if limits["cpu"] != "1" {
+		t.Errorf("cpu limit = %v, want 1", limits["cpu"])
+	}
+
+	// Explicit values flow through unchanged.
+	workDir2 := t.TempDir()
+	params2 := gcpParams(workDir2)
+	params2.GcpServerMemory = 1024
+	params2.GcpServerCPUs = 2
+	params2.GcpServerTimeout = 30
+	if err := WriteGcpResources(workDir2, params2); err != nil {
+		t.Fatalf("WriteGcpResources: %v", err)
+	}
+	res2 := readJSONFile(t, filepath.Join(workDir2, "resources.tf.json"))
+	spec2 := res2["resource"].(map[string]any)["google_cloud_run_service"].(map[string]any)["main"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	if got := spec2["timeout_seconds"].(float64); got != 30 {
+		t.Errorf("timeout_seconds = %v, want 30", got)
+	}
+	limits2 := spec2["containers"].([]interface{})[0].(map[string]any)["resources"].(map[string]any)["limits"].(map[string]any)
+	if limits2["memory"] != "1024Mi" || limits2["cpu"] != "2" {
+		t.Errorf("limits = %v, want 1024Mi and 2", limits2)
+	}
+}
+
 // TestGcpDomainMappingGatedOnCustomDomain verifies the domain mapping resource
 // is generated when (and only when) the stage declares a CustomDomain, and that
 // the enable_domain_mapping tfvar follows.

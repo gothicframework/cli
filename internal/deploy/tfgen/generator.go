@@ -29,6 +29,12 @@ type TfGenParams struct {
 	// container serves /public from the image). GCPCDNWithLoadBalancer adds
 	// the private bucket. AWS stacks ignore it.
 	Serving config.GCPServing
+	// GcpServerMemory / GcpServerCPUs / GcpServerTimeout carry the container
+	// limits; the generator resolves the platform minimum (512 MiB, 1 vCPU,
+	// 60 s) when a value is zero, and writes them explicitly either way.
+	GcpServerMemory  int
+	GcpServerCPUs    int
+	GcpServerTimeout int
 	// GcpProject is the GCP project ID the GCP stack deploys into (the google
 	// provider's project argument). AWS stacks ignore it.
 	GcpProject    string

@@ -122,11 +122,14 @@ type EnvVariables struct {
 // per-stage *config.EnvValue fields) so the serving profile has a single
 // source of truth; the parser fills it and tfgen consumes it.
 type GCPProvider struct {
-	Project  string            `json:"project"`
-	Region   string            `json:"region"`
-	Serving  config.GCPServing `json:"serving"`
-	Stages   map[string]GCPStageEnv `json:"stages"`
-	Provider string            `json:"provider"` // "gcloud": the CLI binary the user has installed
+	Project       string            `json:"project"`
+	Region        string            `json:"region"`
+	Serving       config.GCPServing `json:"serving"`
+	ServerMemory  int               `json:"serverMemory"`
+	ServerCPUs    int               `json:"serverCPUs"`
+	ServerTimeout int               `json:"serverTimeout"`
+	Stages        map[string]GCPStageEnv `json:"stages"`
+	Provider string `json:"provider"` // "gcloud": the CLI binary the user has installed
 }
 
 // GCPStageEnv mirrors the GCP stage config with ENV variables and custom domain.

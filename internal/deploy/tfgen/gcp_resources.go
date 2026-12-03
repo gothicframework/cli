@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/gothicframework/core/config"
@@ -89,19 +90,54 @@ func GcpResources(params TfGenParams) map[string]interface{} {
 	return resources
 }
 
-// gcpServiceSpec builds the Cloud Run template spec. On the CDN profile the
-// container runs as the app service account, so the metadata-server token it
-// obtains carries exactly the bucket-reader grant of that account (least
-// privilege, no key file ever born).
+// Cloud Run platform minima the deploy writes explicitly, so the stack never
+// inherits a silent platform default: memory, vCPUs and the request timeout.
+const (
+	gcpMinMemoryMiB  = 512
+	gcpMinCPUs       = 1
+	gcpMinTimeoutSec = 60
+)
+
+// gcpServerLimits resolves the container limits the stack declares: the
+// configured value, or the platform minimum when the config leaves it at zero.
+func gcpServerLimits(params TfGenParams) (memoryMiB, cpus, timeoutSec int) {
+	memoryMiB = params.GcpServerMemory
+	if memoryMiB <= 0 {
+		memoryMiB = gcpMinMemoryMiB
+	}
+	cpus = params.GcpServerCPUs
+	if cpus <= 0 {
+		cpus = gcpMinCPUs
+	}
+	timeoutSec = params.GcpServerTimeout
+	if timeoutSec <= 0 {
+		timeoutSec = gcpMinTimeoutSec
+	}
+	return memoryMiB, cpus, timeoutSec
+}
+
+// gcpServiceSpec builds the Cloud Run template spec. The container limits are
+// always explicit (the platform minimum when the config leaves them at zero).
+// On the CDN profile the container runs as the app service account, so the
+// metadata-server token it obtains carries exactly the bucket-reader grant of
+// that account (least privilege, no key file ever born).
 func gcpServiceSpec(params TfGenParams) map[string]interface{} {
+	memoryMiB, cpus, timeoutSec := gcpServerLimits(params)
 	spec := map[string]interface{}{
 		"container_concurrency": 100,
+		"timeout_seconds":       timeoutSec,
 		"containers": []interface{}{
 			map[string]interface{}{
 				"image": "${var.gcp_image_uri}",
 				"ports": []interface{}{
 					map[string]interface{}{
 						"container_port": 8080,
+					},
+				},
+				"resources": map[string]interface{}{
+					"limits": map[string]interface{}{
+						"memory": fmt.Sprintf("%dMi", memoryMiB),
+						"cpu":    strconv.Itoa(cpus),
 					},
 				},
 				"env": gcpEnvList(params),

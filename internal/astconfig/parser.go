@@ -467,6 +467,18 @@ func parseGCPProvider(fset *token.FileSet, v ast.Expr) (cli.GCPProvider, error) 
 			default:
 				return gcp, fmt.Errorf("unknown GCP serving profile %q at %s: valid profiles are gothic.GCPCloudRunBasic and gothic.GCPCDNWithLoadBalancer", name, fset.Position(kv.Value.Pos()))
 			}
+		case "ServerMemory":
+			if n, ok := intLit(kv.Value); ok {
+				gcp.ServerMemory = n
+			}
+		case "ServerCPUs":
+			if n, ok := intLit(kv.Value); ok {
+				gcp.ServerCPUs = n
+			}
+		case "ServerTimeout":
+			if n, ok := intLit(kv.Value); ok {
+				gcp.ServerTimeout = n
+			}
 		case "Stages":
 			stages, err := parseGCPStages(fset, kv.Value)
 			if err != nil {
