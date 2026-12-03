@@ -73,6 +73,7 @@ var gothicReservedNames = map[string]bool{
 	"resources.tf.json":             true,
 	"outputs.tf.json":               true,
 	"gothic_outputs.tf.json":        true,
+	"gothic_domain_outputs.tf.json": true,
 	"gothic_vars.auto.tfvars.json":  true,
 	"env_resolved.tf.json":          true,
 	"gothic_image.auto.tfvars.json": true,
@@ -152,6 +153,12 @@ func (g *Generator) prepareGcp(workDir string, params TfGenParams) error {
 		return err
 	}
 	if err := WriteGcpOutputs(workDir); err != nil {
+		return err
+	}
+	// The domain outputs reference the domain-mapping resource, which only
+	// exists when the stage declares a CustomDomain; tofu validates resource
+	// references statically, so they are generated conditionally.
+	if err := WriteGcpDomainOutputs(workDir, enableDomainMapping); err != nil {
 		return err
 	}
 	// User infra is merged LAST so the collision guard sees the full set of

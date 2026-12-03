@@ -23,7 +23,8 @@ import (
 //   - Cloud Run service instead of Lambda Function
 //   - GAR instead of ECR
 //   - GCS bucket instead of S3
-//   - No CloudFront CDN (static assets served directly or via Cloud CDN)
+//   - No CloudFront CDN (static assets sync to a private GCS bucket; the
+//     container serves the site itself)
 //   - No VPC attachment needed (Cloud Run handles networking)
 //
 // Memory, timeout, and concurrency use Cloud Run's service defaults; the
@@ -75,13 +76,26 @@ func GcpResources(params TfGenParams) map[string]interface{} {
 				},
 			},
 		},
-		// GCS bucket for static assets (/public/*), served directly or via
-		// Cloud CDN.
+		// GCS bucket for the synced /public/* assets. It stays private: the
+		// deploy writes objects with its own deploy-time credentials and no
+		// IAM member grants anonymous reads.
 		"google_storage_bucket": map[string]interface{}{
 			"main": map[string]interface{}{
 				"name":          "${var.bucket_name}",
 				"location":      "${var.region}",
 				"storage_class": "STANDARD",
+			},
+		},
+		// Public HTTP entry point. Nothing sits in front of the service (this
+		// stack has no load balancer), so the service itself must accept
+		// anonymous requests: roles/run.invoker to allUsers is what makes the
+		// deployed site reachable at its URL.
+		"google_cloud_run_service_iam_member": map[string]interface{}{
+			"public": map[string]interface{}{
+				"service":  "${google_cloud_run_service.main.name}",
+				"location": "${var.region}",
+				"role":     "roles/run.invoker",
+				"member":   "allUsers",
 			},
 		},
 	}
@@ -127,6 +141,28 @@ func WriteGcpOutputs(workDir string) error {
 		"gothic_bucket_name":  "${google_storage_bucket.main.name}",
 	}
 	return writeJSON(filepath.Join(workDir, "gothic_outputs.tf.json"), map[string]any{"locals": locals})
+}
+
+// WriteGcpDomainOutputs writes gothic_domain_outputs.tf.json: the two stack
+// outputs that reference the google_cloud_run_domain_mapping resource. The file
+// is generated only when the stage declares a CustomDomain, because tofu
+// validates resource references statically and an always-present output pointing
+// at a never-generated resource fails apply outright (the embedded
+// outputs.tf.json carries no such references).
+func WriteGcpDomainOutputs(workDir string, enableDomainMapping bool) error {
+	if !enableDomainMapping {
+		return nil
+	}
+	return writeJSON(filepath.Join(workDir, "gothic_domain_outputs.tf.json"), map[string]any{
+		"output": map[string]any{
+			"custom_domain_record_name": map[string]any{
+				"value": "${one(google_cloud_run_domain_mapping.main[*].status[0].resource_records[0].name)}",
+			},
+			"custom_domain_record_data": map[string]any{
+				"value": "${one(google_cloud_run_domain_mapping.main[*].status[0].rrdata[0])}",
+			},
+		},
+	})
 }
 
 // gcpResolve turns an EnvValue into the tf expression the GCP config uses.

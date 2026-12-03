@@ -144,6 +144,14 @@ func TestGcpDomainMappingGatedOnCustomDomain(t *testing.T) {
 	if got := envDoc["locals"].(map[string]any)["custom_domain"]; got != "app.example.com" {
 		t.Errorf("local.custom_domain = %v, want app.example.com", got)
 	}
+	// The resource-referencing outputs exist only with the mapping resource.
+	domOut := readJSONFile(t, filepath.Join(workDir, "gothic_domain_outputs.tf.json"))
+	domOutputs := domOut["output"].(map[string]any)
+	for _, name := range []string{"custom_domain_record_name", "custom_domain_record_data"} {
+		if _, ok := domOutputs[name]; !ok {
+			t.Errorf("gothic_domain_outputs.tf.json missing output %s", name)
+		}
+	}
 
 	// Without a CustomDomain: no mapping resource + gate false.
 	workDir = t.TempDir()
@@ -157,6 +165,10 @@ func TestGcpDomainMappingGatedOnCustomDomain(t *testing.T) {
 	vars = readJSONFile(t, filepath.Join(workDir, "gothic_vars.auto.tfvars.json"))
 	if vars["enable_domain_mapping"] != false {
 		t.Errorf("enable_domain_mapping = %v, want false", vars["enable_domain_mapping"])
+	}
+	// And the outputs that reference the mapping resource are not generated.
+	if _, err := os.Stat(filepath.Join(workDir, "gothic_domain_outputs.tf.json")); !os.IsNotExist(err) {
+		t.Error("gothic_domain_outputs.tf.json must be absent without CustomDomain")
 	}
 }
 
