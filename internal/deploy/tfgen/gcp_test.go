@@ -100,12 +100,25 @@ func TestGcpPrepareGeneratesStack(t *testing.T) {
 		t.Error("GCP stack must not emit aws data-source blocks")
 	}
 
-	// gothic_outputs.tf.json is the user-infra locals contract.
+	// gothic_outputs.tf.json is the user-infra locals contract. The basic
+	// profile (the zero Serving) has no bucket, so the bucket local must be
+	// absent along with its stack output file.
 	contract := readJSONFile(t, filepath.Join(workDir, "gothic_outputs.tf.json"))
 	gLocals := contract["locals"].(map[string]any)
-	for _, name := range []string{"gothic_service_name", "gothic_service_url", "gothic_bucket_name"} {
+	for _, name := range []string{"gothic_service_name", "gothic_service_url"} {
 		if _, ok := gLocals[name]; !ok {
 			t.Errorf("gothic_outputs.tf.json missing local %s", name)
+		}
+	}
+	if _, ok := gLocals["gothic_bucket_name"]; ok {
+		t.Error("basic profile must not reference a bucket in the locals contract")
+	}
+	if _, ok := res["resource"].(map[string]any)["google_storage_bucket"]; ok {
+		t.Error("basic profile must not generate a GCS bucket resource")
+	}
+	for _, name := range []string{"gothic_bucket_outputs.tf.json"} {
+		if _, err := os.Stat(filepath.Join(workDir, name)); !os.IsNotExist(err) {
+			t.Errorf("%s must be absent on the basic profile", name)
 		}
 	}
 
@@ -113,6 +126,123 @@ func TestGcpPrepareGeneratesStack(t *testing.T) {
 	for _, name := range []string{"gothic_cache_policy.tf.json"} {
 		if _, err := os.Stat(filepath.Join(workDir, name)); err == nil {
 			t.Errorf("%s must not be generated for GCP", name)
+		}
+	}
+}
+
+// TestGcpCDNProfileGeneratesBucket verifies the CDN profile materializes the
+// private GCS bucket resource, its locals entry and its stack output file,
+// which the basic profile must all omit.
+func TestGcpCDNProfileGeneratesBucket(t *testing.T) {
+	g := NewGenerator()
+	workDir := t.TempDir()
+
+	params := gcpParams(workDir)
+	params.Serving = config.GCPCDNWithLoadBalancer
+	if err := g.Prepare(workDir, params); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+
+	res := readJSONFile(t, filepath.Join(workDir, "resources.tf.json"))
+	bucket, ok := res["resource"].(map[string]any)["google_storage_bucket"]
+	if !ok {
+		t.Fatal("CDN profile must generate the GCS bucket resource")
+	}
+	if got := bucket.(map[string]any)["main"].(map[string]any)["storage_class"]; got != "STANDARD" {
+		t.Errorf("bucket storage_class = %v, want STANDARD", got)
+	}
+	contract := readJSONFile(t, filepath.Join(workDir, "gothic_outputs.tf.json"))
+	if _, ok := contract["locals"].(map[string]any)["gothic_bucket_name"]; !ok {
+		t.Error("CDN profile locals contract missing gothic_bucket_name")
+	}
+	out := readJSONFile(t, filepath.Join(workDir, "gothic_bucket_outputs.tf.json"))
+	if _, ok := out["output"].(map[string]any)["gcs_bucket_name"]; !ok {
+		t.Error("gothic_bucket_outputs.tf.json missing gcs_bucket_name output")
+	}
+}
+
+// TestGcpCDNProfileGeneratesEdgeStack verifies the CDN profile's edge: the
+// serverless NEG fronting the service, the CDN-enabled backend, the url map,
+// the managed certificate for the stage domain, the HTTPS proxy, the reserved
+// IP and the forwarding rule, plus the least-privilege identity pair (the app
+// service account reading only its own bucket; the LB's service agent as the
+// sole invoker). No Cloud Run domain mapping and no allUsers may appear.
+func TestGcpCDNProfileGeneratesEdgeStack(t *testing.T) {
+	g := NewGenerator()
+	workDir := t.TempDir()
+
+	params := gcpParams(workDir)
+	params.Serving = config.GCPCDNWithLoadBalancer
+	params.CustomDomain = &config.EnvValue{Source: config.RawEnv, Value: "app.example.com"}
+	if err := g.Prepare(workDir, params); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+
+	doc := readJSONFile(t, filepath.Join(workDir, "resources.tf.json"))
+	res := doc["resource"].(map[string]any)
+	for _, kind := range []string{
+		"google_compute_region_network_endpoint_group",
+		"google_compute_backend_service",
+		"google_compute_url_map",
+		"google_compute_managed_ssl_certificate",
+		"google_compute_target_https_proxy",
+		"google_compute_global_address",
+		"google_compute_global_forwarding_rule",
+		"google_service_account",
+		"google_storage_bucket_iam_member",
+	} {
+		if _, ok := res[kind]; !ok {
+			t.Errorf("CDN profile stack missing resource %s", kind)
+		}
+	}
+
+	// The backend carries the CDN on USE_ORIGIN_HEADERS: the app's
+	// Cache-Control headers decide what the edge keeps.
+	backend := res["google_compute_backend_service"].(map[string]any)["main"].(map[string]any)
+	if backend["enable_cdn"] != true {
+		t.Error("backend service must enable the CDN")
+	}
+	policy := backend["cdn_policy"].(map[string]any)
+	if policy["cache_mode"] != "USE_ORIGIN_HEADERS" {
+		t.Errorf("cdn_policy.cache_mode = %v, want USE_ORIGIN_HEADERS", policy["cache_mode"])
+	}
+	// The certificate is issued for the stage's domain value.
+	cert := res["google_compute_managed_ssl_certificate"].(map[string]any)["main"].(map[string]any)
+	domains := cert["managed"].(map[string]any)["domains"].([]interface{})
+	if len(domains) != 1 || domains[0] != "${local.custom_domain}" {
+		t.Errorf("managed cert domains = %v, want the local.custom_domain reference", domains)
+	}
+	// The LB's service agent is the only invoker.
+	iam := res["google_cloud_run_service_iam_member"].(map[string]any)
+	if _, ok := iam["public"]; ok {
+		t.Error("CDN profile must not grant allUsers invoker")
+	}
+	if got := iam["lb_invoker"].(map[string]any)["member"]; got != "service-${data.google_project.project.number}@serverless-rosa-proxy.iam.gserviceaccount.com" {
+		t.Errorf("invoker member = %v, want the LB service agent", got)
+	}
+	// The app runs as its own least-privilege service account.
+	spec := res["google_cloud_run_service"].(map[string]any)["main"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	if got := spec["service_account_name"]; got != "${google_service_account.app.email}" {
+		t.Errorf("service_account_name = %v, want the app SA", got)
+	}
+	// No Cloud Run domain mapping exists on the CDN profile: the domain lives
+	// on the certificate, and DNS points at the reserved IP.
+	if _, ok := res["google_cloud_run_domain_mapping"]; ok {
+		t.Error("CDN profile must not generate a Cloud Run domain mapping")
+	}
+
+	// The data source carrying the project number exists.
+	data := doc["data"].(map[string]any)
+	if _, ok := data["google_project"].(map[string]any)["project"]; !ok {
+		t.Error("CDN profile stack missing the google_project data source")
+	}
+
+	// The CDN outputs carry the reserved IP and the url map to invalidate.
+	out := readJSONFile(t, filepath.Join(workDir, "gothic_cdn_outputs.tf.json"))
+	outputs := out["output"].(map[string]any)
+	for _, name := range []string{"lb_ip", "cdn_url_map_name"} {
+		if _, ok := outputs[name]; !ok {
+			t.Errorf("gothic_cdn_outputs.tf.json missing output %s", name)
 		}
 	}
 }

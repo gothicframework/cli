@@ -178,7 +178,7 @@ var Config = gothic.Config{
 	Runtime: gothic.RuntimeConfig{
 		CacheStrategy: gothic.CACHE_CONTROL_HEADERS,
 	},
-	Deploy: &gothic.DeployConfig{Provider: gothic.AWS},
+	Deploy: &gothic.DeployConfig{Target: gothic.AWS},
 }
 `
 	dir := t.TempDir()

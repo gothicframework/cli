@@ -10,93 +10,62 @@ import (
 )
 
 // GcpResources returns the base resources.tf.json for GCP: the Cloud Run
-// service, the GCS asset bucket, and — when the stage declares a CustomDomain —
-// the Cloud Run domain mapping that serves it with a Google-managed TLS
-// certificate (provisioned automatically once the domain is verified).
+// service, and the serving profile the stage declares:
+//
+//   - GCPCloudRunBasic (default): the container serves ./public from the image
+//     (DISK) or from its embedded FS (EMBEDDED); the allUsers invoker makes the
+//     service reachable at its run.app URL; a CustomDomain adds the Cloud Run
+//     domain mapping with the Google-managed certificate.
+//   - GCPCDNWithLoadBalancer: a global external Application Load Balancer
+//     fronts the service through a serverless NEG, with Cloud CDN enabled on
+//     the backend (the app's Cache-Control headers drive the edge), the
+//     Google-managed certificate issued for the stage domain (DNS points at
+//     the reserved IP), a private GCS bucket the app streams /public/* from,
+//     and only the load balancer's service agent allowed to invoke the app.
 //
 // Everything the config object carries for GCP is materialized here:
 //   - params.EnvVars  → the container's environment (on top of GOTHIC_PROVIDER)
-//   - params.CustomDomain → enable_domain_mapping + local.custom_domain
+//   - params.Serving → which profile's edge exists
+//   - params.CustomDomain → basic: domain mapping; CDN: managed cert domain
 //   - params.Project/Region → provider wiring (main.tf.json)
 //
 // Key differences from AWS:
 //   - Cloud Run service instead of Lambda Function
 //   - GAR instead of ECR
 //   - GCS bucket instead of S3
-//   - No CloudFront CDN (static assets sync to a private GCS bucket; the
-//     container serves the site itself)
+//   - No CloudFront (the GCP CDN profile uses Cloud CDN behind its own LB)
 //   - No VPC attachment needed (Cloud Run handles networking)
 //
 // Memory, timeout, and concurrency use Cloud Run's service defaults; the
 // container maps HTTP port 8080 (the Cloud Run $PORT contract).
 func GcpResources(params TfGenParams) map[string]interface{} {
-	// The container's env list: every config ENV entry resolved through
-	// local.env_vars (raw values land here as plain strings; GCP rejects
-	// SSM/Secrets Manager sources at resolution time), plus GOTHIC_PROVIDER
-	// telling the runtime it's running on GCP.
-	env := []interface{}{
-		map[string]interface{}{
-			"name":  "GOTHIC_PROVIDER",
-			"value": "GCP",
-		},
-	}
-	keys := make([]string, 0, len(params.EnvVars))
-	for k := range params.EnvVars {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		env = append(env, map[string]interface{}{
-			"name":  k,
-			"value": fmt.Sprintf(`local.env_vars["%s"]`, k),
-		})
-	}
-
 	resources := map[string]interface{}{
-		// Cloud Run service — the main compute.
+		// Cloud Run service — the main compute on every profile.
 		"google_cloud_run_service": map[string]interface{}{
 			"main": map[string]interface{}{
 				"name":     "${var.service_name}",
 				"location": "${var.region}",
 				"template": map[string]interface{}{
-					"spec": map[string]interface{}{
-						"container_concurrency": 100,
-						"containers": []interface{}{
-							map[string]interface{}{
-								"image": "${var.gcp_image_uri}",
-								"ports": []interface{}{
-									map[string]interface{}{
-										"container_port": 8080,
-									},
-								},
-								"env": env,
-							},
-						},
-					},
+					"spec": gcpServiceSpec(params),
 				},
 			},
 		},
-		// GCS bucket for the synced /public/* assets. It stays private: the
-		// deploy writes objects with its own deploy-time credentials and no
-		// IAM member grants anonymous reads.
-		"google_storage_bucket": map[string]interface{}{
-			"main": map[string]interface{}{
-				"name":          "${var.bucket_name}",
-				"location":      "${var.region}",
-				"storage_class": "STANDARD",
-			},
-		},
-		// Public HTTP entry point. Nothing sits in front of the service (this
-		// stack has no load balancer), so the service itself must accept
-		// anonymous requests: roles/run.invoker to allUsers is what makes the
-		// deployed site reachable at its URL.
-		"google_cloud_run_service_iam_member": map[string]interface{}{
-			"public": map[string]interface{}{
-				"service":  "${google_cloud_run_service.main.name}",
-				"location": "${var.region}",
-				"role":     "roles/run.invoker",
-				"member":   "allUsers",
-			},
+	}
+	if params.Serving == config.GCPCDNWithLoadBalancer {
+		addGcpCdnStack(resources)
+		return resources
+	}
+
+	// Basic profile: the service faces the internet directly (no load
+	// balancer in this stack), so it must accept anonymous requests:
+	// roles/run.invoker to allUsers is what makes the deployed site reachable
+	// at its URL.
+	resources["google_cloud_run_service_iam_member"] = map[string]interface{}{
+		"public": map[string]interface{}{
+			"service":  "${google_cloud_run_service.main.name}",
+			"location": "${var.region}",
+			"role":     "roles/run.invoker",
+			"member":   "allUsers",
 		},
 	}
 
@@ -120,12 +89,200 @@ func GcpResources(params TfGenParams) map[string]interface{} {
 	return resources
 }
 
+// gcpServiceSpec builds the Cloud Run template spec. On the CDN profile the
+// container runs as the app service account, so the metadata-server token it
+// obtains carries exactly the bucket-reader grant of that account (least
+// privilege, no key file ever born).
+func gcpServiceSpec(params TfGenParams) map[string]interface{} {
+	spec := map[string]interface{}{
+		"container_concurrency": 100,
+		"containers": []interface{}{
+			map[string]interface{}{
+				"image": "${var.gcp_image_uri}",
+				"ports": []interface{}{
+					map[string]interface{}{
+						"container_port": 8080,
+					},
+				},
+				"env": gcpEnvList(params),
+			},
+		},
+	}
+	if params.Serving == config.GCPCDNWithLoadBalancer {
+		spec["service_account_name"] = "${google_service_account.app.email}"
+	}
+	return spec
+}
+
+// addGcpCdnStack materializes the CDN profile's edge: the private bucket, the
+// app service account (bucket reader only), the serverless NEG fronting the
+// Cloud Run service, the global backend service with Cloud CDN enabled, the
+// url map, the managed certificate, the HTTPS proxy, the reserved IP and the
+// forwarding rule. The app's own Cache-Control headers drive the edge cache
+// (cache_mode USE_ORIGIN_HEADERS), and the deploy invalidates it at the end.
+// The domain maps here, not to the service: DNS points at the reserved IP and
+// the Google-managed certificate is issued for it, so no Cloud Run domain
+// mapping exists in this profile.
+func addGcpCdnStack(resources map[string]interface{}) {
+	// GCS bucket for the synced /public/* assets. It stays private: the
+	// deploy writes objects with its own deploy-time credentials, and the only
+	// reader is the app service account that streams them on /public/*.
+	resources["google_storage_bucket"] = map[string]interface{}{
+		"main": map[string]interface{}{
+			"name":          "${var.bucket_name}",
+			"location":      "${var.region}",
+			"storage_class": "STANDARD",
+		},
+	}
+	// The app's least-privilege identity: objectViewer on its own bucket and
+	// nothing else. On Cloud Run the metadata server issues its token, so no
+	// service-account key file is ever created.
+	resources["google_service_account"] = map[string]interface{}{
+		"app": map[string]interface{}{
+			"account_id":   "${var.service_name}-app",
+			"display_name": "${var.service_name} app",
+		},
+	}
+	resources["google_storage_bucket_iam_member"] = map[string]interface{}{
+		"app_viewer": map[string]interface{}{
+			"bucket": "${google_storage_bucket.main.name}",
+			"role":   "roles/storage.objectViewer",
+			"member": "serviceAccount:${google_service_account.app.email}",
+		},
+	}
+	// Only the load balancer's service agent may invoke the service: no
+	// anonymous traffic reaches the app through the run.app URL in this
+	// profile; everything arrives through the edge.
+	resources["google_cloud_run_service_iam_member"] = map[string]interface{}{
+		"lb_invoker": map[string]interface{}{
+			"service":  "${google_cloud_run_service.main.name}",
+			"location": "${var.region}",
+			"role":     "roles/run.invoker",
+			"member":   "service-${data.google_project.project.number}@serverless-rosa-proxy.iam.gserviceaccount.com",
+		},
+	}
+	// Serverless NEG: the LB's backend group pointing at the Cloud Run service.
+	resources["google_compute_region_network_endpoint_group"] = map[string]interface{}{
+		"neg": map[string]interface{}{
+			"name":                  "${var.service_name}-neg",
+			"region":                "${var.region}",
+			"network_endpoint_type": "SERVERLESS",
+			"cloud_run": map[string]interface{}{
+				"service": "${google_cloud_run_service.main.name}",
+			},
+		},
+	}
+	// Global backend service with the CDN enabled; the origin (the app)
+	// dictates what the edge caches through its Cache-Control headers.
+	resources["google_compute_backend_service"] = map[string]interface{}{
+		"main": map[string]interface{}{
+			"name":      "${var.service_name}-backend",
+			"protocol":  "HTTPS",
+			"enable_cdn": true,
+			"cdn_policy": map[string]interface{}{
+				"cache_mode": "USE_ORIGIN_HEADERS",
+			},
+			"backend": []interface{}{
+				map[string]interface{}{
+					"group": "${google_compute_region_network_endpoint_group.neg.id}",
+				},
+			},
+		},
+	}
+	resources["google_compute_url_map"] = map[string]interface{}{
+		"main": map[string]interface{}{
+			"name":           "${var.service_name}-url-map",
+			"default_service": "${google_compute_backend_service.main.id}",
+		},
+	}
+	resources["google_compute_managed_ssl_certificate"] = map[string]interface{}{
+		"main": map[string]interface{}{
+			"name": "${var.service_name}-cert",
+			"managed": map[string]interface{}{
+				"domains": []interface{}{"${local.custom_domain}"},
+			},
+		},
+	}
+	resources["google_compute_target_https_proxy"] = map[string]interface{}{
+		"main": map[string]interface{}{
+			"name":            "${var.service_name}-https-proxy",
+			"url_map":         "${google_compute_url_map.main.id}",
+			"ssl_certificates": []interface{}{"${google_compute_managed_ssl_certificate.main.id}"},
+		},
+	}
+	resources["google_compute_global_address"] = map[string]interface{}{
+		"lb_ip": map[string]interface{}{
+			"name": "${var.service_name}-lb-ip",
+		},
+	}
+	resources["google_compute_global_forwarding_rule"] = map[string]interface{}{
+		"main": map[string]interface{}{
+			"name":        "${var.service_name}-fr",
+			"target":      "${google_compute_target_https_proxy.main.id}",
+			"ip_address":  "${google_compute_global_address.lb_ip.id}",
+			"ip_protocol": "TCP",
+			"port_range":  "443",
+		},
+	}
+}
+
+// gcpEnvList builds the container's env list: every config ENV entry resolved
+// through local.env_vars (raw values land here as plain strings; GCP rejects
+// SSM/Secrets Manager sources at resolution time), plus GOTHIC_PROVIDER
+// telling the runtime it's running on GCP. On the CDN profile the bucket name
+// rides as GOTHIC_ASSETS_BUCKET so the app streams /public/* from it.
+func gcpEnvList(params TfGenParams) []interface{} {
+	env := []interface{}{
+		map[string]interface{}{
+			"name":  "GOTHIC_PROVIDER",
+			"value": "GCP",
+		},
+	}
+	keys := make([]string, 0, len(params.EnvVars))
+	for k := range params.EnvVars {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		env = append(env, map[string]interface{}{
+			"name":  k,
+			"value": fmt.Sprintf(`local.env_vars["%s"]`, k),
+		})
+	}
+	if params.Serving == config.GCPCDNWithLoadBalancer {
+		env = append(env, map[string]interface{}{
+			"name":  "GOTHIC_ASSETS_BUCKET",
+			"value": "${var.bucket_name}",
+		})
+	}
+	return env
+}
+
+// GcpDataSources returns the data sources the stack needs. The project data
+// source carries the project NUMBER, which builds the load balancer's service
+// agent (the only identity allowed to invoke the app on the CDN profile).
+func GcpDataSources(params TfGenParams) map[string]interface{} {
+	if params.Serving != config.GCPCDNWithLoadBalancer {
+		return nil
+	}
+	return map[string]interface{}{
+		"google_project": map[string]interface{}{
+			"project": map[string]interface{}{
+				"project_id": "${var.project}",
+			},
+		},
+	}
+}
+
 // WriteGcpResources writes resources.tf.json into workDir from GcpResources.
 // The GCP resource set is generated rather than embedded because the container
 // env list depends on the stage's config ENV entries.
 func WriteGcpResources(workDir string, params TfGenParams) error {
-	return writeJSON(filepath.Join(workDir, "resources.tf.json"),
-		map[string]any{"resource": GcpResources(params)})
+	doc := map[string]any{"resource": GcpResources(params)}
+	if data := GcpDataSources(params); data != nil {
+		doc["data"] = data
+	}
+	return writeJSON(filepath.Join(workDir, "resources.tf.json"), doc)
 }
 
 // WriteGcpOutputs writes gothic_outputs.tf.json for GCP: a `locals` block
@@ -133,12 +290,16 @@ func WriteGcpResources(workDir string, params TfGenParams) error {
 // `gothic_*` names. This is the public contract user infra/ files build
 // against (attaching a Cloud Armor policy, granting a service account access
 // to the bucket) — it decouples them from Gothic's internal resource
-// addresses, which may change.
-func WriteGcpOutputs(workDir string) error {
+// addresses, which may change. The bucket local exists only when the profile
+// has a bucket (the CDN profile); tofu validates resource references
+// statically, so a basic-profile stack must not reference the absent bucket.
+func WriteGcpOutputs(workDir string, hasBucket bool) error {
 	locals := map[string]any{
 		"gothic_service_name": "${google_cloud_run_service.main.name}",
 		"gothic_service_url":  "${google_cloud_run_service.main.status[0].url}",
-		"gothic_bucket_name":  "${google_storage_bucket.main.name}",
+	}
+	if hasBucket {
+		locals["gothic_bucket_name"] = "${google_storage_bucket.main.name}"
 	}
 	return writeJSON(filepath.Join(workDir, "gothic_outputs.tf.json"), map[string]any{"locals": locals})
 }
@@ -160,6 +321,47 @@ func WriteGcpDomainOutputs(workDir string, enableDomainMapping bool) error {
 			},
 			"custom_domain_record_data": map[string]any{
 				"value": "${one(google_cloud_run_domain_mapping.main[*].status[0].rrdata[0])}",
+			},
+		},
+	})
+}
+
+// WriteGcpBucketOutputs writes gothic_bucket_outputs.tf.json: the stack output
+// carrying the private asset bucket's name. The file is generated only when the
+// serving profile has a bucket (the CDN profile); tofu validates resource
+// references statically and an always-present output pointing at a
+// never-generated resource fails apply outright.
+func WriteGcpBucketOutputs(workDir string, hasBucket bool) error {
+	if !hasBucket {
+		return nil
+	}
+	return writeJSON(filepath.Join(workDir, "gothic_bucket_outputs.tf.json"), map[string]any{
+		"output": map[string]any{
+			"gcs_bucket_name": map[string]any{
+				"value": "${google_storage_bucket.main.name}",
+			},
+		},
+	})
+}
+
+// WriteGcpCdnOutputs writes gothic_cdn_outputs.tf.json: the CDN profile's
+// stack outputs. The file is generated only for that profile; tofu validates
+// resource references statically and an always-present output pointing at a
+// never-generated resource fails apply outright.
+func WriteGcpCdnOutputs(workDir string, hasCdn bool) error {
+	if !hasCdn {
+		return nil
+	}
+	return writeJSON(filepath.Join(workDir, "gothic_cdn_outputs.tf.json"), map[string]any{
+		"output": map[string]any{
+			// The IP the stage's DNS records must point at (A/AAAA for the
+			// stage's CustomDomain).
+			"lb_ip": map[string]any{
+				"value": "${google_compute_global_address.lb_ip.address}",
+			},
+			// The url map the deploy invalidates after every asset sync.
+			"cdn_url_map_name": map[string]any{
+				"value": "${google_compute_url_map.main.name}",
 			},
 		},
 	})

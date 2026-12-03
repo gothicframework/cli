@@ -30,6 +30,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # directory ("failed to load /app: permission denied").
 COPY --from=builder /app /app
 
+# The basic serving profile (GCPCloudRunBasic) serves /public/* from the
+# container disk: the generated assets ride in the image next to the process
+# CWD. On EMBEDDED they are already inside the binary and this copy is simply
+# unused; the CDN profile streams from the bucket instead.
+COPY --from=builder /src/public /public
+
 # The server binds HTTP_LISTEN_ADDR (":80" when unset), a port a non-root Cloud
 # Run process cannot bind and not the port Cloud Run probes. Pin the listener
 # to :8080, the port the service forwards traffic to (the image ENV is a

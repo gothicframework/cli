@@ -89,6 +89,12 @@ func (command *DeployCommand) Deploy(stage string, action string) error {
 		return fmt.Errorf("Deploy configuration missing in gothic.config.go")
 	}
 
+	// The Binary target builds a self-hosting binary instead of touching a
+	// cloud: same front-end build, then the binary + hosting instructions.
+	if config.Deploy.Target == gothic_cli.Binary {
+		return deployBinary(command, config, stage, action)
+	}
+
 	// A stage must be declared in gothic.config.go under the selected provider
 	// (Deploy.Providers.AWS.Stages or Deploy.Providers.GCP.Stages). Deploying an
 	// undeclared stage is almost always a typo (e.g. "de" instead of "dev") that
@@ -117,34 +123,8 @@ func (command *DeployCommand) Deploy(stage string, action string) error {
 	// so they matter only for a deploy — a teardown needs none of them. Build them
 	// first (and only here) so a local build failure aborts before we touch AWS.
 	if action == "deploy" {
-		// Deploying EMBEDDED to AWS bakes ./public into the Lambda even though
-		// CloudFront/S3 serve /public/*. Warn (don't block) — the file is still
-		// generated below so the build stays consistent with the config.
-		if w := embeddedOnAWSWarning(&config); w != "" {
-			fmt.Println(paint(clrYellow, "⚠ "+w))
-		}
-		deployPhase("Building front-end assets (Templ · Tailwind · WASM)")
-		if err := command.cli.Templ.Render(); err != nil {
+		if err := buildFrontEndAssets(command, &config); err != nil {
 			return err
-		}
-		if err := command.cli.FileBasedRouter.Render(config.GoModName); err != nil {
-			return err
-		}
-		if err := syncEmbeddedPublicFile(&config); err != nil {
-			return err
-		}
-		if err := command.cli.Tailwind.Build(); err != nil {
-			return err
-		}
-		command.cli.Wasm.PregenerateTopicStubs()
-		wasmPages, err := command.cli.Wasm.ScanPages("src/pages", "src/components")
-		if err != nil {
-			return fmt.Errorf("wasm: scan pages: %w", err)
-		}
-		if len(wasmPages) > 0 {
-			if err := command.cli.Wasm.GenerateAll(wasmPages, "public/wasm"); err != nil {
-				return fmt.Errorf("wasm: build: %w", err)
-			}
 		}
 	}
 
@@ -198,13 +178,26 @@ func (command *DeployCommand) Deploy(stage string, action string) error {
 		if err != nil {
 			return err
 		}
-		deployPhase("Uploading static assets to S3")
-		if err := cdn.SyncAssets(ctx, bucketName, "public/"); err != nil {
-			return fmt.Errorf("error uploading assets to S3: %w", err)
-		}
-		if distID := outputs["cloudfront_distribution_id"]; distID != "" {
-			if err := cdn.InvalidateCache(ctx, distID); err != nil {
-				return fmt.Errorf("error invalidating CloudFront cache: %w", err)
+		if basicGCP := config.Deploy.Target == gothic_cli.GCP && config.Deploy.Providers.GCP.Serving == gothic_config.GCPCloudRunBasic; basicGCP {
+			// The basic profile has no asset bucket: the assets ride inside the
+			// container image (baked with the binary on EMBEDDED, copied next to
+			// it on DISK), so there is nothing to upload.
+			deployPhase("Assets are baked into the container image (GCPCloudRunBasic: no asset bucket)")
+		} else {
+			deployPhase("Uploading static assets to the asset bucket")
+			if err := cdn.SyncAssets(ctx, bucketName, "public/"); err != nil {
+				return fmt.Errorf("error uploading assets to the asset bucket: %w", err)
+			}
+			if distID := outputs["cloudfront_distribution_id"]; distID != "" {
+				if err := cdn.InvalidateCache(ctx, distID); err != nil {
+					return fmt.Errorf("error invalidating CloudFront cache: %w", err)
+				}
+			}
+			if urlMap := outputs["cdn_url_map_name"]; urlMap != "" {
+				deployPhase("Invalidating the Cloud CDN edge (/*)")
+				if err := cdn.InvalidateCache(ctx, urlMap); err != nil {
+					return fmt.Errorf("error invalidating the Cloud CDN cache: %w", err)
+				}
 			}
 		}
 		// AfterDeploy receives the stack outputs (CloudFront ID, S3 ARN, etc.).
@@ -213,10 +206,20 @@ func (command *DeployCommand) Deploy(stage string, action string) error {
 			return err
 		}
 		printDeploySummary(stage, outputs)
+		if config.Deploy.Target == gothic_cli.GCP && config.Deploy.Providers.GCP.Serving == gothic_config.GCPCloudRunBasic {
+			fmt.Println(paint(clrYellow, "ℹ GCPCloudRunBasic caches per instance: every instance Cloud Run scales up starts with an empty cache, and a deploy replaces all instances at once. Set Runtime.CacheConfig.MaxEntries to bound the per-instance memory (an unbounded store grows with unique query strings)."))
+		}
+		if config.Deploy.Target == gothic_cli.GCP && config.Deploy.Providers.GCP.Serving == gothic_config.GCPCDNWithLoadBalancer {
+			fmt.Println(paint(clrYellow, "ℹ GCPCDNWithLoadBalancer carries a fixed cost: about US$ 18.25/month for the forwarding rule plus US$ 0.008 per GiB of cache-fill processing, for as long as the stack exists. Tear it down with gothic deploy -a delete when you are done testing."))
+		}
 	case "delete":
-		deployPhase("Removing static assets from S3")
-		if err := cdn.RemoveAssets(ctx, bucketName); err != nil {
-			return err
+		if config.Deploy.Target == gothic_cli.GCP && config.Deploy.Providers.GCP.Serving == gothic_config.GCPCloudRunBasic {
+			deployPhase("No asset bucket exists on GCPCloudRunBasic: assets ride inside the image")
+		} else {
+			deployPhase("Removing static assets from the asset bucket")
+			if err := cdn.RemoveAssets(ctx, bucketName); err != nil {
+				return err
+			}
 		}
 		deployPhase("Destroying infrastructure")
 		if err := engine.Destroy(ctx); err != nil {
@@ -281,7 +284,7 @@ func ensureGitignore(entries ...string) {
 // provider's own terms (AWS Stages vs GCP Stages).
 func declaredStages(dc *gothic_cli.DeployConfig) (stagePath string, names []string, declared map[string]bool) {
 	declared = map[string]bool{}
-	switch dc.Provider {
+	switch dc.Target {
 	case gothic_cli.GCP:
 		stagePath = "Deploy.Providers.GCP.Stages"
 		for s := range dc.Providers.GCP.Stages {
@@ -311,7 +314,7 @@ func declaredStagesHint(stagePath string, names []string) string {
 // deployRegion returns the selected provider's region for the lifecycle-hook
 // context: AWS keeps it on Providers.AWS, GCP on Providers.GCP.
 func deployRegion(dc *gothic_cli.DeployConfig) string {
-	if dc.Provider == gothic_cli.GCP {
+	if dc.Target == gothic_cli.GCP {
 		return dc.Providers.GCP.Region
 	}
 	return dc.Providers.AWS.Region
@@ -320,7 +323,7 @@ func deployRegion(dc *gothic_cli.DeployConfig) string {
 // stageEnv returns the selected provider's ENV map for the stage (nil when the
 // stage is undeclared).
 func stageEnv(dc *gothic_cli.DeployConfig, stage string) map[string]gothic_config.EnvValue {
-	if dc.Provider == gothic_cli.GCP {
+	if dc.Target == gothic_cli.GCP {
 		if s, ok := dc.Providers.GCP.Stages[stage]; ok {
 			return s.ENV
 		}

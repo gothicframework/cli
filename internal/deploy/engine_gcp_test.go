@@ -18,7 +18,7 @@ func TestGcpEnginePrepareSetsAllFields(t *testing.T) {
 		GoModName:   "github.com/you/my-app",
 	}
 	cfg.Deploy = &cli.DeployConfig{
-		Provider: cli.GCP,
+		Target: cli.GCP,
 		Providers: cli.Providers{
 			GCP: cli.GCPProvider{
 				Region: "us-central1",
@@ -123,13 +123,9 @@ func TestGcpCDNCacheControlForImage(t *testing.T) {
 	}
 }
 
-func TestGcpCDNInvalidateCacheIsNoop(t *testing.T) {
-	cdn := &GcpCDN{}
-	// InvalidateCache should be a no-op for GCP
-	if err := cdn.InvalidateCache(context.Background(), "dist-123"); err != nil {
-		t.Errorf("InvalidateCache = %v, want nil", err)
-	}
-}
+// The invalidation is covered by TestGcpCDNInvalidateCacheRunsURLMapFlush and
+// TestGcpCDNInvalidateCacheReportsGcloudFailure in cdn_gcp_test.go (it is a
+// real gcloud call now, stubbed there).
 
 func TestGcpCDNRemoveAssetsEmptyBucket(t *testing.T) {
 	cdn := &GcpCDN{}

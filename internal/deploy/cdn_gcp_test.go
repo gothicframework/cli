@@ -2,8 +2,10 @@ package tofu
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -72,10 +74,51 @@ func TestGcpCDNUploadObjectImageContentType(t *testing.T) {
 	}
 }
 
-func TestGcpCDNInvalidateCacheNoop(t *testing.T) {
+// TestGcpCDNInvalidateCacheRunsURLMapFlush verifies the invalidation shells
+// out to gcloud with the stage's url map and the whole-site path, through a
+// stub that records the invocation.
+func TestGcpCDNInvalidateCacheRunsURLMapFlush(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "args.log")
+	stub := filepath.Join(t.TempDir(), "gcloud-stub")
+	script := fmt.Sprintf("#!/bin/sh\necho \"$@\" >> %s\n", log)
+	if err := os.WriteFile(stub, []byte(script), 0755); err != nil {
+		t.Fatalf("writing stub: %v", err)
+	}
+	gcloudCommand = stub
+	defer func() { gcloudCommand = "gcloud" }()
+
 	cdn := &GcpCDN{}
-	// InvalidateCache should be a no-op for GCP
-	if err := cdn.InvalidateCache(context.Background(), "dist-123"); err != nil {
-		t.Errorf("InvalidateCache = %v, want nil", err)
+	if err := cdn.InvalidateCache(context.Background(), "app-dev-url-map"); err != nil {
+		t.Fatalf("InvalidateCache: %v", err)
+	}
+	data, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatalf("the stub never ran: %v", err)
+	}
+	invocation := string(data)
+	for _, want := range []string{"compute", "url-maps", "invalidate-cdn-cache", "app-dev-url-map", "--path=/*"} {
+		if !strings.Contains(invocation, want) {
+			t.Errorf("invocation missing %q, got: %s", want, invocation)
+		}
+	}
+}
+
+// TestGcpCDNInvalidateCacheReportsGcloudFailure surfaces the gcloud failure
+// with the url map named, instead of a bare exit status.
+func TestGcpCDNInvalidateCacheReportsGcloudFailure(t *testing.T) {
+	stub := filepath.Join(t.TempDir(), "gcloud-failing")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\necho boom >&2\nexit 1\n"), 0755); err != nil {
+		t.Fatalf("writing stub: %v", err)
+	}
+	gcloudCommand = stub
+	defer func() { gcloudCommand = "gcloud" }()
+
+	cdn := &GcpCDN{}
+	err := cdn.InvalidateCache(context.Background(), "app-dev-url-map")
+	if err == nil {
+		t.Fatal("expected an error, got nil")
+	}
+	if !strings.Contains(err.Error(), "app-dev-url-map") {
+		t.Errorf("error should name the url map, got: %v", err)
 	}
 }

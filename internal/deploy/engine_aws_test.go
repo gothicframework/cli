@@ -79,7 +79,7 @@ func newTestEngine(s3m bootstrapS3Iface, ddbm bootstrapDDBIface) *TofuAwsEngine 
 		config: &cli.Config{
 			ProjectName: "demo",
 			GoModName:   "example.com/demo",
-			Deploy: &cli.DeployConfig{Provider: cli.AWS, Providers: cli.Providers{AWS: cli.AWSProvider{
+			Deploy: &cli.DeployConfig{Target: cli.AWS, Providers: cli.Providers{AWS: cli.AWSProvider{
 				Region:  "us-east-1",
 				Profile: "default",
 			}}},
@@ -257,7 +257,7 @@ func TestBuildTfGenParamsMapsPointerFields(t *testing.T) {
 		config: &cli.Config{
 			ProjectName: "demo",
 			Deploy: &cli.DeployConfig{
-				Provider: cli.AWS,
+				Target: cli.AWS,
 				Providers: cli.Providers{AWS: cli.AWSProvider{
 					Region:        "us-east-1",
 					Profile:       "default",
@@ -293,7 +293,7 @@ func TestBuildTfGenParams_InjectsGothicProvider(t *testing.T) {
 		config: &cli.Config{
 			ProjectName: "demo",
 			Deploy: &cli.DeployConfig{
-				Provider: cli.AWS,
+				Target: cli.AWS,
 				Providers: cli.Providers{AWS: cli.AWSProvider{
 					Region:  "us-east-1",
 					Profile: "default",
@@ -339,7 +339,7 @@ func TestBuildTfGenParams_DoesNotMutateStageENV(t *testing.T) {
 		config: &cli.Config{
 			ProjectName: "demo",
 			Deploy: &cli.DeployConfig{
-				Provider: cli.AWS,
+				Target: cli.AWS,
 				Providers: cli.Providers{AWS: cli.AWSProvider{
 					Region:  "us-east-1",
 					Profile: "default",
@@ -371,7 +371,7 @@ func TestPrepareComputesDeterministicNames(t *testing.T) {
 			ProjectName: "demo",
 			GoModName:   "example.com/demo",
 			Deploy: &cli.DeployConfig{
-				Provider: cli.AWS,
+				Target: cli.AWS,
 				Providers: cli.Providers{AWS: cli.AWSProvider{
 					Region:  "us-east-1",
 					Profile: "default",

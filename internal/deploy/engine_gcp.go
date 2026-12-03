@@ -103,6 +103,7 @@ func (e *GcpEngine) Prepare(ctx context.Context, stage string) error {
 
 	params := tfgen.TfGenParams{
 		Provider:    config.GCP,
+		Serving:     gcp.Serving,
 		GcpProject:  gcp.Project,
 		ProjectName: c.ProjectName,
 		Stage:       e.stage,

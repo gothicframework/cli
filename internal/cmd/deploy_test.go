@@ -210,7 +210,7 @@ func newDeleteTestConfig() gothic_cli.Config {
 	return gothic_cli.Config{
 		ProjectName: "demo",
 		GoModName:   "example.com/demo",
-		Deploy: &gothic_cli.DeployConfig{Provider: gothic_cli.AWS, Providers: gothic_cli.Providers{AWS: gothic_cli.AWSProvider{
+		Deploy: &gothic_cli.DeployConfig{Target: gothic_cli.AWS, Providers: gothic_cli.Providers{AWS: gothic_cli.AWSProvider{
 			Region:  "us-east-1",
 			Profile: "default",
 		}}},

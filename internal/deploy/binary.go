@@ -58,7 +58,7 @@ func init() {
 		return NewBinaryManager(c)
 	}
 	cli.NewDeploymentEngine = func(c *cli.Config, awsCfg any) (cli.DeploymentEngine, error) {
-		if c.Deploy != nil && c.Deploy.Provider == cli.GCP {
+		if c.Deploy != nil && c.Deploy.Target == cli.GCP {
 			return NewGcpEngine(c)
 		}
 		cfg, ok := awsCfg.(aws.Config)
@@ -68,7 +68,7 @@ func init() {
 		return NewTofuAwsEngine(c, cfg)
 	}
 	cli.NewCDNEngine = func(c *cli.Config, awsCfg any) cli.CDNEngine {
-		if c.Deploy != nil && c.Deploy.Provider == cli.GCP {
+		if c.Deploy != nil && c.Deploy.Target == cli.GCP {
 			return NewGcpCDN(c.Deploy.Providers.GCP.Project)
 		}
 		cfg, ok := awsCfg.(aws.Config)

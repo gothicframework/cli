@@ -85,7 +85,7 @@ func writeConfig(t *testing.T, contents string) {
 		// top level); the generated gothic.config.go nests it under the v3
 		// Provider + Providers.AWS structure.
 		b.WriteString("\tDeploy: &gothic.DeployConfig{\n")
-		b.WriteString("\t\tProvider: gothic.AWS,\n")
+		b.WriteString("\t\tTarget: gothic.AWS,\n")
 		b.WriteString("\t\tProviders: gothic.Providers{\n")
 		b.WriteString("\t\t\tAWS: gothic.AWSProvider{\n")
 		if v, ok := num(dep, "serverMemory"); ok {

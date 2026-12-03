@@ -24,6 +24,11 @@ type TfGenParams struct {
 	// (the Provider enum's first entry), so callers that leave it unset get the
 	// AWS stack unchanged.
 	Provider config.Provider
+	// Serving selects the GCP serving profile the stack materializes. The
+	// zero value is GCPCloudRunBasic: service only, no GCS asset bucket (the
+	// container serves /public from the image). GCPCDNWithLoadBalancer adds
+	// the private bucket. AWS stacks ignore it.
+	Serving config.GCPServing
 	// GcpProject is the GCP project ID the GCP stack deploys into (the google
 	// provider's project argument). AWS stacks ignore it.
 	GcpProject    string
@@ -74,6 +79,8 @@ var gothicReservedNames = map[string]bool{
 	"outputs.tf.json":               true,
 	"gothic_outputs.tf.json":        true,
 	"gothic_domain_outputs.tf.json": true,
+	"gothic_bucket_outputs.tf.json": true,
+	"gothic_cdn_outputs.tf.json":    true,
 	"gothic_vars.auto.tfvars.json":  true,
 	"env_resolved.tf.json":          true,
 	"gothic_image.auto.tfvars.json": true,
@@ -152,7 +159,19 @@ func (g *Generator) prepareGcp(workDir string, params TfGenParams) error {
 	if err := WriteGcpResources(workDir, params); err != nil {
 		return err
 	}
-	if err := WriteGcpOutputs(workDir); err != nil {
+	hasBucket := params.Serving == config.GCPCDNWithLoadBalancer
+	if err := WriteGcpOutputs(workDir, hasBucket); err != nil {
+		return err
+	}
+	// The bucket output references the bucket resource, which exists only on
+	// the CDN profile; tofu validates resource references statically, so it
+	// is generated conditionally.
+	if err := WriteGcpBucketOutputs(workDir, hasBucket); err != nil {
+		return err
+	}
+	// The CDN outputs reference the load balancer resources, which exist only
+	// on the CDN profile.
+	if err := WriteGcpCdnOutputs(workDir, hasBucket); err != nil {
 		return err
 	}
 	// The domain outputs reference the domain-mapping resource, which only

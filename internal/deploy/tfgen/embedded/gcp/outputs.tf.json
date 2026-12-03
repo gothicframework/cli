@@ -8,9 +8,6 @@
     },
     "custom_domain": {
       "value": "${var.enable_domain_mapping ? local.custom_domain : \"\"}"
-    },
-    "gcs_bucket_name": {
-      "value": "${google_storage_bucket.main.name}"
     }
   }
 }

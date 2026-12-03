@@ -156,10 +156,21 @@ func (c *GcpCDN) RemoveAssets(ctx context.Context, bucketName string) error {
 	return delCmd.Run()
 }
 
-// InvalidateCache is a no-op for GCP. GCS objects are immutable and overwritten
-// directly on new deploy. There is no CDN cache invalidation API.
+// InvalidateCache flushes the Cloud CDN edge for the whole site at the end of
+// a deploy: the stage's url map carries the CDN-enabled backend, and the
+// invalidate path "/*" drops every cached object so the first request after a
+// deploy refills the edge with fresh content. distributionID here is the
+// generated stack's url map name (the cdn_url_map_name output).
 func (c *GcpCDN) InvalidateCache(ctx context.Context, distributionID string) error {
-	// No-op: GCP doesn't have CloudFront-style invalidations. Assets are
-	// overwritten on deploy and cache-control headers manage browser/CDN caching.
+	cmd := exec.CommandContext(ctx, gcloudCommand, "compute", "url-maps", "invalidate-cdn-cache",
+		distributionID, "--path=/*", "--quiet")
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("invalidating Cloud CDN cache for url map %q: %w", distributionID, err)
+	}
 	return nil
 }
+
+// gcloudCommand is the binary the GCP deploy shells out to. It is a variable
+// only so tests can point it at a stub recording the invocation.
+var gcloudCommand = "gcloud"
