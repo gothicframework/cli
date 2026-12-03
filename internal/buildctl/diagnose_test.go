@@ -21,41 +21,41 @@ func TestDiagnoseTranslatesTheTaxonomy(t *testing.T) {
 			raw:     "src/pages/counter.templ:17:3: syntax error: unexpected for, expected element or expression",
 			wantSub: []string{"text node", "for"},
 			wantFix: "{ \"for …\" }",
-			wantSk:  "gothic-routing",
+			wantSk:  "gothic-pages",
 		},
 		{
 			name:    "go:embed directive inside templ text",
 			raw:     "src/pages/index_templ.go:42:1: misplaced go:embed directive",
 			wantSub: []string{"//go:embed", "templ"},
 			wantFix: "plain .go file",
-			wantSk:  "gothic-invariants",
+			wantSk:  "gothic-engine",
 		},
 		{
 			name:    "net/http dragged into TinyGo by Decode DTO",
 			raw:     "wasm: build counter (embedded tinygo): error: package net/http is not supported by TinyGo",
 			wantSub: []string{"net/http", "TinyGo"},
 			wantFix: "src/shared",
-			wantSk:  "gothic-typed-fetch-json",
+			wantSk:  "gothic-pages",
 		},
 		{
 			name:    "undefined topic accessor (stub ordering)",
 			raw:     "./.gen-123/main.go:23:5: undefined: AppTopic",
 			wantSub: []string{"topic_gen.go"},
 			wantFix: "PregenerateTopicStubs",
-			wantSk:  "gothic-wasm-state-topics",
+			wantSk:  "gothic-pages",
 		},
 		{
 			name:    "local import resolution fails",
 			raw:     "wasm: load packages: no required module provides package demo/src/shared; to add it: go get demo/src/shared",
 			wantSub: []string{"replace", "go mod tidy"},
-			wantSk:  "gothic-invariants",
+			wantSk:  "gothic-engine",
 		},
 		{
 			name:    "package-level var in ClientSideState",
 			raw:     "src/pages/counter_templ.go:12:2: ClientSideState references package-level var \"step\" — only func, const, and type declarations can be tree-shaken into WASM; move \"step\" inside the ClientSideState body",
 			wantSub: []string{"package-level", "tree-shaken"},
 			wantFix: "const",
-			wantSk:  "gothic-wasm-state-topics",
+			wantSk:  "gothic-pages",
 		},
 	}
 	for _, tt := range tests {
@@ -94,12 +94,12 @@ func TestDiagnoseDoesNotCrossTranslate(t *testing.T) {
 		{
 			name:     "templ parse error is not a module problem",
 			raw:      "src/pages/home.templ:5:1: syntax error: unexpected EOF",
-			notSkill: "gothic-invariants",
+			notSkill: "gothic-engine",
 		},
 		{
 			name:     "missing module is not a templ problem",
 			raw:      "no required module provides package github.com/you/app/v3/src/shared",
-			notSkill: "gothic-routing",
+			notSkill: "gothic-pages",
 		},
 	}
 	for _, tt := range tests {
