@@ -86,6 +86,15 @@ func (c *GcpCDN) uploadObject(ctx context.Context, bucketName, key, path string)
 		"storage", "cp",
 		"--cache-control", c.cacheControlForPath(key),
 	}
+	// Precompressed variants carry the Content-Encoding metadata: GCS serves it
+	// as the response's Content-Encoding, which is what tells the browser to
+	// brotli/gzip-decode the body before compiling the WebAssembly module.
+	switch {
+	case strings.HasSuffix(key, ".br"):
+		args = append(args, "--content-encoding=BR")
+	case strings.HasSuffix(key, ".gz"):
+		args = append(args, "--content-encoding=GZIP")
+	}
 	if ct := c.contentTypeForPath(key); ct != "" {
 		args = append(args, fmt.Sprintf("--content-type=%s", ct))
 	}
