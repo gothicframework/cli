@@ -55,7 +55,8 @@ func (command *HotReloadCommand) mcpCapability() *mcp.Capability {
 		Timeline: mcp.HTTPBaseTimeline{
 			Base: mcpProxyBase,
 		},
-		Skills: command.skillSet(),
+		Skills:        command.skillSet(),
+		SkillBaseline: cliBaselinePins(),
 		MarkSink: func(event string, payload map[string]any) error {
 			command.cli.Proxy.Ingest(mcpMarkRecord(event, payload))
 			return nil
@@ -92,6 +93,20 @@ func (command *HotReloadCommand) sessionBrowser() *browser.Manager {
 	command.managedMu.Lock()
 	defer command.managedMu.Unlock()
 	return command.managedBrowser
+}
+
+// cliBaselinePins reads the CLI's own framework module baseline — the
+// versions this binary scaffolds against and its embedded skills target —
+// as a pin matrix keyed by full module path. The skill surface compares the
+// project's pins (Config.FrameworkModules, the same matrix skillSet builds
+// the Set with) against it to advise on divergences; the baseline lives in
+// this package (version.go), so the value plugs in directly.
+func cliBaselinePins() map[string]string {
+	pins := make(map[string]string, len(FrameworkModules))
+	for _, mod := range FrameworkModules {
+		pins[mod.Path] = mod.Version
+	}
+	return pins
 }
 
 // skillSet resolves the bundled skills against the project's own framework

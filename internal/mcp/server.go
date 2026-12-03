@@ -73,6 +73,13 @@ type Capability struct {
 	// Skills serves the bundled skill documents.
 	Skills SkillsPort
 
+	// SkillBaseline is the CLI's own framework module pin matrix — the
+	// versions this binary's embedded skills target. The skill tools compare
+	// the project's pins (Skills.Pins()) against it and surface a one-line
+	// advisory per module whose pin diverges; nil or empty silences the
+	// advisory entirely.
+	SkillBaseline map[string]string
+
 	// MarkSink injects a named mark into the dev bus (nil disables record_mark).
 	MarkSink MarkSink
 
@@ -113,6 +120,9 @@ func buildServer(factory func() *Capability) *mcp.Server {
 				"view = PNG stills of the page (+zoom for one region); record_* = screencast " +
 				"takes for motion; build_* = the build pipeline; skillsearch/skillinfo/skill = " +
 				"bundled framework docs; trace/logs = the observation timeline. " +
+				"The bundled skills are the framework's documentation for agents: load " +
+				"gothic-philosophy via skill before any work on the project — discovery " +
+				"is version-gated by the project's framework module pins. " +
 				"Pick the lightest medium you can actually consume: read view's PNGs when " +
 				"you can see images (record_* only for animation) — the view/zoom text maps " +
 				"are the fallback for clients that cannot see images; a vision-capable " +

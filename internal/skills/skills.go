@@ -19,6 +19,18 @@
 // Discovery (Search / Applicable) is version-gated. Explicit named requests
 // (Info / Load) serve the embedded document whenever the name exists — the
 // caller asked for it by exact name, so intent wins over the pin filter.
+//
+// A body may also carry version-sliced content blocks:
+//
+//	:::gothic core@>=1.6.0 middlewares@>=1.3.0
+//	...content...
+//	:::
+//
+// The block spec uses the same constraint grammar as applies_to. Render
+// slices a body against a pin matrix: satisfied blocks render their content
+// inline (the fences disappear), unsatisfied blocks are removed entirely, and
+// text outside blocks always stays. Load serves the raw embedded body; the
+// serving surface decides whether to hand out rendered bodies.
 package skills
 
 import (
@@ -244,13 +256,26 @@ type Set struct {
 // should come from the consuming project's go.mod require block
 // (cli.Config.FrameworkModules), optionally merged with the CLI's own
 // FrameworkModules baseline where a project omits a pin.
+//
+// The matrix is copied, so the Set stays resolved against the pins it was
+// built with even if the caller mutates the map afterwards.
 func New(pins map[string]string) *Set {
-	return &Set{pins: pins}
+	copied := make(map[string]string, len(pins))
+	for key, value := range pins {
+		copied[key] = value
+	}
+	return &Set{pins: copied}
 }
 
 // pinFor resolves a module reference (short name or full path) to a valid
-// semver version from the pin matrix.
+// semver version from the Set's pin matrix.
 func (s *Set) pinFor(module string) (string, bool) {
+	return resolvePin(s.pins, module)
+}
+
+// resolvePin resolves a module reference (short name or full path) to a valid
+// semver version from a pin matrix.
+func resolvePin(pins map[string]string, module string) (string, bool) {
 	lookup := []string{module}
 	if full, ok := modulePaths[module]; ok {
 		lookup = append(lookup, full)
@@ -259,7 +284,7 @@ func (s *Set) pinFor(module string) (string, bool) {
 		lookup = append(lookup, short)
 	}
 	for _, key := range lookup {
-		if v, ok := s.pins[key]; ok {
+		if v, ok := pins[key]; ok {
 			v = strings.TrimSpace(v)
 			if !strings.HasPrefix(v, "v") {
 				v = "v" + v

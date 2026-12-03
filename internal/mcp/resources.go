@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/gothicframework/cli/v4/internal/skills"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -41,11 +42,27 @@ func (s *surface) registerResources(srv *mcp.Server) {
 			return nil, mcp.ResourceNotFoundError(uri)
 		}
 		d := docs[0]
+		// Same contract as the skill tool: the body renders against the
+		// set's own pins, and the contents' _meta echoes the resolution
+		// (the resource plane has no structured output).
+		body, err := skills.Render(d.Body, sk.Pins())
+		if err != nil {
+			return nil, fmt.Errorf("skill %q: body fails to render (content bug): %w", d.Name, err)
+		}
+		resolvedFor, baseline, advisory := resolutionEcho(c, sk)
+		meta := mcp.Meta{"resolved_for": resolvedFor}
+		if baseline {
+			meta["baseline"] = true
+		}
+		if len(advisory) > 0 {
+			meta["advisory"] = advisory
+		}
 		return &mcp.ReadResourceResult{
 			Contents: []*mcp.ResourceContents{{
 				URI:      uri,
 				MIMEType: "text/markdown",
-				Text:     d.Body,
+				Text:     body,
+				Meta:     meta,
 			}},
 		}, nil
 	}

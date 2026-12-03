@@ -1,0 +1,164 @@
+---
+name: gothic-dev-mcp
+description: "How to drive the dev-session MCP: navigate and act on the managed browser, probe page state, view/zoom/diff/compare renders, record video takes, read the server trace and the dev bus, run the bounded audit, and use the build tools, a task → tool recipe for each. Also the canonical home of the dev-session protocol: the hot-reload session, its default-on MCP, the visible managed browser, and the one-session-per-machine rule. Use when verifying or inspecting work in the managed browser, or following a request or a value end to end."
+applies_to:
+---
+
+# Gothic dev MCP: the practical guide
+
+You are connected to the dev session's MCP (`/_gothicframework/mcp`). It
+drives the session's managed browser and reads the **server trace** and the
+**dev bus**, the two instruments for verifying your work end to end. The
+session's ground rules (what `gothic hot-reload` does, the
+one-session-per-machine rule, and when a (re)start is legitimate) are the
+next section.
+
+## The dev session
+
+`gothic hot-reload` is the dev session: it builds and serves the app on the
+internal port (`:60714`) behind the dev proxy at **`127.0.0.1:3000`**, sets
+`GOTHIC_MODE=dev` for you, watches sources (templ/Tailwind/WASM) and reloads.
+**It opens the managed browser VISIBLE on start**, pointed at the app, so the
+maintainer watches the app while working; agents can flip it to headless
+per session with `browser_mode`.
+
+- **The Developer MCP is part of this session**: it serves
+  `/_gothicframework/mcp` on the proxy, **default-on**, with an opt-out
+  `--no-mcp`. The session owns a managed browser (headless or headful) that
+  the MCP drives; **the managed window opens VISIBLE at session start** so
+  the developer sees the app while working (`browser_mode` flips headless
+  per session).
+- **If you are reading this through the MCP, the session is already running:
+  never start a second `gothic hot-reload` as part of normal work.** A second
+  instance builds first, then dies at bind with `failed to start proxy
+  server: ... address already in use`; if it started while the first was
+  rebuild-halted, two watchers race the same `.gothicCli/` caches and the
+  served artifacts become undefined. The ports are fixed (`:3000` proxy /
+  `:60714` app) and machine-shared. There is no `--port` override in this
+  version, so **one dev session per machine** regardless of directory.
+
+**When CAN a (re)start happen?**
+
+- **Nothing answers on `127.0.0.1:3000`** (a quick GET fails to connect):
+  no session holds the ports: starting one is the normal path.
+- **The developer explicitly asks for a restart**: stop the old session
+  first (its own shutdown or the pid file the starter saved), confirm `:3000`
+  is free, then start the new one. Never start-before-stop.
+
+**When a restart shows up as legitimate but is still mine to refuse:**
+
+- Procedural restarts, cursor-style re-invocations, "let me run it to be
+  sure": an agent inside an MCP session got here THROUGH the live session;
+  starting another one is always a mistake with a painful cleanup.
+- `GOTHIC_MODE=dev` effects (also active under any other dev run): local-dev
+  cache backend, cache flush at startup, unconditional disk serving of
+  `/public/*`, `no-store` headers, conditional-request headers stripped.
+
+> Note: the public docs page for the dev command does not document the MCP
+> or the managed browser; this skill is the source of truth for the
+> session's behavior.
+
+## Golden rules
+
+- **See, don't guess**: after any change, look at the page (`view`/`zoom`)
+  before declaring victory.
+- **PNGs first**: `view` returns screenshots; read them if your client sees
+  images. `include_text` text-maps are the text-only client's fallback.
+- **Video is for motion**: `record_*` only when animation/transition matters.
+- **`probe` reads, `act` changes**: a probe is read-style by contract; any
+  change goes through `act`.
+
+## The recipe: task → tools
+
+| You want to… | Do this |
+|---|---|
+| Check how a page renders | `navigate` → `view` (PNG at one or more widths); `zoom` for one region by CSS selector at full resolution |
+| Fill a form and submit | `act`: ordered actions (`fill`, `click`, `hover`, `scroll`, `key`, `select`, `goto`) by CSS selector, then `view`/`zoom` the result |
+| Read a value from the page | `probe`: one read-style JS expression (default: a page-state probe) → JSON; example: `({ready: window.__gothicCoreReady})` |
+| Test a mobile layout | `set_viewport` (pin e.g. a 375px width; holds across navigations) → `view`; `compare` captures two widths side by side, cell by cell |
+| Catch a visual regression | `diff`: the first call stores the baseline, later calls report changed cells |
+| Watch an animation/transition | `record_start` → (`record_mark` before the trigger) → `act` → `record_stop` → `record_frames` (frames, deltas, keyframes, marks) |
+| Follow a request server-side | `trace`: per-request stages, redacted, newest first |
+| Follow data in the browser | `logs`: the dev bus (topic traffic, durable state, control-plane events, act marks) |
+| Quality-gate a page | `audit`: web-vitals (FCP/LCP/CLS/TBT/INP) + DOM/SEO checks + axe accessibility rules, findings only |
+| Rebuild after edits | `hot-reload` already rebuilds on save; force stages with `build_templ`/`build_css`/`build_wasm`/`build_go`, `sync` for everything in pipeline order, `build_status` to check freshness |
+| Work headless (or back to visible) | `browser_mode`: flips headless/headful per session; profile and pinned viewport survive, re-pin with `set_viewport` after a relaunch |
+| Find framework guidance | `skillsearch` → `skillinfo` → `skill` (see `gothic-philosophy`) |
+
+## Worked example: verifying a login form
+
+```text
+navigate    → the login page on the dev origin
+act         → fill #email "user@example.com"; fill #password "wrong"; click button[type=submit]
+trace       → the POST stage: middleware ran, the handler returned 422
+view/zoom   → the same form re-rendered, the error message inline under the input
+```
+
+The server stayed the source of truth (the 422 carried the re-rendered form;
+see `gothic-philosophy`); the MCP proved it, stage by stage and pixel by pixel.
+
+## Video recipe (only when motion matters)
+
+```text
+record_start   → returns the take id
+record_mark    → "before-submit" (timestamped into the take's timeline)
+act            → the transition you want to capture
+record_stop    → the take's timeline manifest summary
+record_frames  → frames, deltas, keyframes, marks (frame file paths only on request)
+```
+
+## How data flows, and where to watch it
+
+A request becomes a page in stages: `trace` shows the server side (request →
+middleware → `Middleware` props → templ render → response). After the response,
+`logs` shows the browser side: the mount, topic traffic (`gothic:*` events),
+durable state, and the marks you injected with `record_mark`. Between the two
+you can follow a value from the HTTP request through props into the rendered
+page and into whatever the client did with it.
+
+The app's own per-request logger: the scaffold wires
+`middlewares.Logger()` and dev mode keeps it quiet unless
+`gothic hot-reload --verbose` (or `GOTHIC_VERBOSE=true`) is set. `trace`
+is the CLI's redacted per-request view; the verbose logger is the
+unredacted stream (JSON on AWS, pretty on a TTY, key=value when
+redirected).
+
+## What the agent CAN do
+
+- Drive the managed browser (`navigate`, `act`, `browser_mode`,
+  `set_viewport`) and inspect it (`probe`, `view`, `zoom`, `diff`,
+  `compare`).
+- Record and read takes (`record_start`/`stop`/`mark`/`frames`) when motion
+  matters, marking the timeline deliberately.
+- Read the server `trace` and the dev bus (`logs`) to follow data end to end.
+- Run the bounded `audit` (web-vitals, SEO, axe) and use the build tools
+  (`build_templ`/`build_css`/`build_wasm`/`build_go`/`sync`/`build_status`).
+- Flip the browser headless/headful per session with `browser_mode`; the
+  profile and pinned viewport survive.
+
+## What the agent CANNOT do
+
+- Change the page through `probe`: it is read-style by contract; changes go
+  through `act`.
+- Navigate outside the allowlist-gated dev origin.
+- Spend video where a still answers: `record_*` takes are for motion; layout
+  and style checks use `view`/`zoom` PNGs.
+- Read `include_text` maps when your client sees images: they cost more
+  tokens for a worse result and are the text-only client's fallback.
+- Run stages that `hot-reload` already runs on save without checking
+  `build_status` first: redundant builds queue behind the watcher.
+- Start a second dev session for a "fresh" MCP: one session per machine;
+  restarts go through the developer (see *The dev session*).
+
+## Pitfalls
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `navigate` refuses the URL | Off the allowlist-gated dev origin | Use the dev origin's URL |
+| `probe` had no effect | It is read-only by contract | Move the change into `act` |
+| Take too heavy / full of still moments | Recording when motion doesn't matter | `view`/`zoom` PNGs; record only the transition window |
+| Stale render after an edit | Artifacts mid-rebuild | `build_status`, then `sync` or the specific stage |
+| Diff reports nothing after a change | The first `diff` stored the NEW state as baseline | Re-baseline deliberately after a known-good render |
+| Viewport resets unexpectedly | The pin survives navigations, not a browser relaunch | Re-pin with `set_viewport` after `browser_mode` |
+| Behavior unchanged right after editing `ClientSideState` | The WASM stage is still running: paint-first means markup/server paint on the first reload, binaries land on the second | Wait for the second reload; `build_status` tells you when stages are fresh |
+| WASM unchanged after a toolchain or CLI update, no error | The WASM cache key is a source fingerprint: toolchain/CLI-only changes do not invalidate it | `gothic wasm clean`, then `build_wasm` (or `sync`) |

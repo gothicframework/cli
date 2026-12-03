@@ -68,6 +68,9 @@ type SkillsPort interface {
 	Info(names []string) []skills.SkillInfo
 	Load(names []string) []skills.Document
 	Names() []string
+	// Pins returns the pin matrix the set was resolved against: a copy,
+	// never nil; empty means the versionless embedded baseline.
+	Pins() map[string]string
 }
 
 // TimelinePort reads the session's observation timeline from both planes: the

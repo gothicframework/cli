@@ -13,6 +13,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -283,6 +284,86 @@ func (f *fakeMarkSink) Mark(event string, _ map[string]any) error {
 	return nil
 }
 
+// fixtureSkillName is the fake skill port's document name.
+const fixtureSkillName = "gothic-fixture"
+
+// fixtureSkillBody carries two :::gothic version blocks over stable text:
+// core@>=1.6.0 (satisfied by a current pin, dropped by an old one) and
+// middlewares@>=2.0.0 (dropped by a current pin, satisfied by a future one) —
+// every load-path rendering case the surface can hit.
+const fixtureSkillBody = `# Fixture skill
+
+Always-visible text.
+
+:::gothic core@>=1.6.0
+Core 1.6+ content.
+:::
+
+:::gothic middlewares@>=2.0.0
+Future middlewares content.
+:::
+
+Trailing text.
+`
+
+// fakeSkills implements SkillsPort over one fixture document with :::gothic
+// version blocks, so the load path's rendering and the resolution echo are
+// observable without touching the embedded corpus.
+type fakeSkills struct {
+	name string
+	body string
+	pins map[string]string
+}
+
+func (f *fakeSkills) Search(query string) []skills.Ref {
+	if query == "" || strings.Contains(f.name, query) {
+		return []skills.Ref{{Name: f.name, Description: "fixture skill"}}
+	}
+	return nil
+}
+
+func (f *fakeSkills) Info(names []string) []skills.SkillInfo {
+	for _, n := range names {
+		if n == f.name {
+			return []skills.SkillInfo{{
+				Ref:       skills.Ref{Name: f.name, Description: "fixture skill"},
+				AppliesTo: "core@>=1.0.0",
+			}}
+		}
+	}
+	return nil
+}
+
+func (f *fakeSkills) Load(names []string) []skills.Document {
+	for _, n := range names {
+		if n == f.name {
+			return []skills.Document{{
+				Ref:       skills.Ref{Name: f.name, Description: "fixture skill"},
+				AppliesTo: "core@>=1.0.0",
+				Body:      f.body,
+			}}
+		}
+	}
+	return nil
+}
+
+func (f *fakeSkills) Names() []string { return []string{f.name} }
+
+// Pins returns a copy of the fixture's pin matrix (the SkillsPort contract:
+// never nil, never shared).
+func (f *fakeSkills) Pins() map[string]string {
+	out := make(map[string]string, len(f.pins))
+	for k, v := range f.pins {
+		out[k] = v
+	}
+	return out
+}
+
+// newFixtureSkills builds the fake skill port with the given pin matrix.
+func newFixtureSkills(pins map[string]string) *fakeSkills {
+	return &fakeSkills{name: fixtureSkillName, body: fixtureSkillBody, pins: pins}
+}
+
 // ── shared fixtures ────────────────────────────────────────────────────────
 
 const testPageURL = "http://127.0.0.1:60714/"
@@ -356,8 +437,10 @@ type rig struct {
 }
 
 // connect builds the server with the rig's fakes and wires a real client to
-// it over in-memory transports.
-func newRig(t *testing.T) *rig {
+// it over in-memory transports. The skill port and the CLI's baseline matrix
+// are parameters: the default rig serves the real embedded set with no pins
+// and no baseline, and the skill-surface tests swap in fakes.
+func newSkillsRig(t *testing.T, sk SkillsPort, baseline map[string]string) *rig {
 	t.Helper()
 	dir := t.TempDir()
 
@@ -393,7 +476,9 @@ func newRig(t *testing.T) *rig {
 		traces: []map[string]any{{"t": 1000, "seq": 1, "method": "GET", "path": "/"}},
 		recs:   []map[string]any{{"t": 1100, "kind": "topic", "dir": "bcast", "topic": "counter", "field": "count"}},
 	}
-	sk := skills.New(nil) // the real embedded skill set, no version pins
+	if sk == nil {
+		sk = skills.New(nil) // the real embedded skill set, no version pins
+	}
 
 	// A local test server backs the captured page: the audit's HTML fetch
 	// (and any tool asserting on the page URL) reads real, deterministic
@@ -407,13 +492,14 @@ func newRig(t *testing.T) *rig {
 
 	srv := buildServer(func() *Capability {
 		return &Capability{
-			Browser:  fb,
-			Build:    b,
-			Timeline: ft,
-			Skills:   sk,
-			MarkSink: fk.Mark,
-			Engine:   "chromium test",
-			Version:  "v3-test",
+			Browser:       fb,
+			Build:         b,
+			Timeline:      ft,
+			Skills:        sk,
+			SkillBaseline: baseline,
+			MarkSink:      fk.Mark,
+			Engine:        "chromium test",
+			Version:       "v3-test",
 		}
 	})
 
@@ -429,6 +515,12 @@ func newRig(t *testing.T) *rig {
 	t.Cleanup(func() { _ = cs.Close() })
 
 	return &rig{browser: fb, builder: b, timeline: ft, marks: fk, skills: sk, client: cs}
+}
+
+// newRig builds the default rig: the real embedded skill set, no pins, no
+// baseline.
+func newRig(t *testing.T) *rig {
+	return newSkillsRig(t, nil, nil)
 }
 
 // structured decodes a call's structured output into a generic map.
@@ -527,9 +619,21 @@ func callTool(t *testing.T, cs *mcp.ClientSession, name string, args map[string]
 		t.Fatalf("%s: %v", name, err)
 	}
 	if res.IsError {
-		t.Fatalf("%s returned an error result: %v", name, res.Content)
+		t.Fatalf("%s returned an error result: %s", name, toolErrorText(res))
 	}
 	return res
+}
+
+// toolErrorText joins a tool result's text content — the readable form of an
+// error result's message.
+func toolErrorText(res *mcp.CallToolResult) string {
+	var parts []string
+	for _, c := range res.Content {
+		if tc, ok := c.(*mcp.TextContent); ok {
+			parts = append(parts, tc.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
 }
 
 func TestRoundTripNavigate(t *testing.T) {
@@ -898,14 +1002,14 @@ func TestRoundTripBuildTools(t *testing.T) {
 func TestRoundTripSkillTools(t *testing.T) {
 	r := newRig(t)
 	search := asserting[skillSearchOut](t, callTool(t, r.client, toolSkillSearch, map[string]any{
-		"query": "routing",
+		"query": "two doors",
 	}))
-	if !search.OK || len(search.Hits) == 0 || search.Hits[0].Name != "gothic-routing" {
+	if !search.OK || len(search.Hits) == 0 || search.Hits[0].Name != "gothic-engine" {
 		t.Fatalf("skillsearch out = %+v", search)
 	}
 
 	info := asserting[skillInfoOut](t, callTool(t, r.client, toolSkillInfo, map[string]any{
-		"names": []any{"gothic-routing"},
+		"names": []any{"gothic-engine"},
 	}))
 	if !info.OK || len(info.Skills) != 1 || info.Skills[0].AppliesTo == "" {
 		t.Errorf("skillinfo out = %+v", info)
@@ -918,9 +1022,9 @@ func TestRoundTripSkillTools(t *testing.T) {
 	}
 	// The heavy form: full documents for named skills only.
 	heavy := asserting[skillOut](t, callTool(t, r.client, toolSkill, map[string]any{
-		"names": []any{"gothic-routing"},
+		"names": []any{"gothic-engine"},
 	}))
-	if !heavy.OK || len(heavy.Docs) != 1 || !strings.Contains(heavy.Docs[0].Body, "RouteConfig") {
+	if !heavy.OK || len(heavy.Docs) != 1 || !strings.Contains(heavy.Docs[0].Body, "Part I") {
 		t.Errorf("skill heavy form = %+v", heavy.Docs)
 	}
 	// An unknown skill name is refused with the known list in the error.
@@ -932,6 +1036,242 @@ func TestRoundTripSkillTools(t *testing.T) {
 	}
 	if !res.IsError {
 		t.Errorf("unknown skill name must be an error result")
+	}
+}
+
+// ── skill surface: rendering + resolution echo ─────────────────────────────
+
+// coreKey is the full module path key the fixture pins and baselines share
+// (production pins both matrices by full module path).
+const coreKey = "github.com/gothicframework/core"
+
+func TestSkillLoadRendersVersionBlocks(t *testing.T) {
+	// A current line: core's block renders inline, the future middlewares
+	// block is gone.
+	r := newSkillsRig(t, newFixtureSkills(map[string]string{
+		coreKey:                                  "v1.6.0",
+		"github.com/gothicframework/middlewares": "v1.3.0",
+	}), nil)
+	out := asserting[skillOut](t, callTool(t, r.client, toolSkill, map[string]any{
+		"names": []any{fixtureSkillName},
+	}))
+	if !out.OK || len(out.Docs) != 1 {
+		t.Fatalf("skill load = %+v", out)
+	}
+	body := out.Docs[0].Body
+	if !strings.Contains(body, "Core 1.6+ content.") || !strings.Contains(body, "Trailing text.") {
+		t.Errorf("satisfied block content missing: %q", body)
+	}
+	if strings.Contains(body, "Future middlewares content.") || strings.Contains(body, ":::gothic") {
+		t.Errorf("dropped block or fence leaked into the body: %q", body)
+	}
+	if out.Baseline {
+		t.Errorf("a pinned load must not claim baseline: %+v", out)
+	}
+	if len(out.ResolvedFor) != 2 || out.ResolvedFor[coreKey] != "v1.6.0" {
+		t.Errorf("resolved_for = %+v", out.ResolvedFor)
+	}
+
+	// An old project pin drops core's block; a future middlewares pin keeps
+	// the future one.
+	r = newSkillsRig(t, newFixtureSkills(map[string]string{
+		coreKey:                                  "v1.0.0",
+		"github.com/gothicframework/middlewares": "v2.0.0",
+	}), nil)
+	out = asserting[skillOut](t, callTool(t, r.client, toolSkill, map[string]any{
+		"names": []any{fixtureSkillName},
+	}))
+	if !out.OK || len(out.Docs) != 1 {
+		t.Fatalf("second load = %+v", out)
+	}
+	body = out.Docs[0].Body
+	if strings.Contains(body, "Core 1.6+ content.") || strings.Contains(body, ":::gothic") {
+		t.Errorf("dropped core block or fence leaked into the body: %q", body)
+	}
+	if !strings.Contains(body, "Future middlewares content.") {
+		t.Errorf("future middlewares content missing: %q", body)
+	}
+}
+
+func TestSkillLoadBaselineServesAllBlocks(t *testing.T) {
+	r := newSkillsRig(t, newFixtureSkills(nil), nil)
+	out := asserting[skillOut](t, callTool(t, r.client, toolSkill, map[string]any{
+		"names": []any{fixtureSkillName},
+	}))
+	if !out.OK || len(out.Docs) != 1 {
+		t.Fatalf("baseline load = %+v", out)
+	}
+	body := out.Docs[0].Body
+	if !strings.Contains(body, "Core 1.6+ content.") || !strings.Contains(body, "Future middlewares content.") {
+		t.Errorf("the baseline keeps every block inline: %q", body)
+	}
+	if strings.Contains(body, ":::gothic") {
+		t.Errorf("the baseline must not leak fences: %q", body)
+	}
+	if !out.Baseline {
+		t.Errorf("an empty matrix must set the baseline marker: %+v", out)
+	}
+	if out.ResolvedFor == nil || len(out.ResolvedFor) != 0 {
+		t.Errorf("resolved_for must be an empty object, got %+v", out.ResolvedFor)
+	}
+}
+
+func TestSkillToolsEchoResolvedFor(t *testing.T) {
+	// The baseline equals the pins: the echo carries the matrix, the baseline
+	// marker stays off and no advisory fires.
+	pins := map[string]string{
+		coreKey:                                  "v1.6.1-beta.3",
+		"github.com/gothicframework/components":  "v1.3.0",
+		"github.com/gothicframework/middlewares": "v1.3.1-beta.2",
+	}
+	r := newSkillsRig(t, newFixtureSkills(pins), maps.Clone(pins))
+
+	search := asserting[skillSearchOut](t, callTool(t, r.client, toolSkillSearch, map[string]any{"query": ""}))
+	if !search.OK || len(search.ResolvedFor) != len(pins) || search.Baseline || len(search.Advisory) != 0 {
+		t.Errorf("skillsearch echo = %+v", search)
+	}
+	for k, v := range pins {
+		if search.ResolvedFor[k] != v {
+			t.Errorf("skillsearch resolved_for[%s] = %q, want %q", k, search.ResolvedFor[k], v)
+		}
+	}
+
+	info := asserting[skillInfoOut](t, callTool(t, r.client, toolSkillInfo, map[string]any{
+		"names": []any{fixtureSkillName},
+	}))
+	if !info.OK || len(info.ResolvedFor) != len(pins) || info.Baseline || len(info.Advisory) != 0 {
+		t.Errorf("skillinfo echo = %+v", info)
+	}
+
+	sk := asserting[skillOut](t, callTool(t, r.client, toolSkill, map[string]any{}))
+	if !sk.OK || len(sk.ResolvedFor) != len(pins) || sk.Baseline || len(sk.Advisory) != 0 {
+		t.Errorf("skill light echo = %+v", sk)
+	}
+}
+
+func TestSkillToolsMarkEmptyBaseline(t *testing.T) {
+	r := newSkillsRig(t, newFixtureSkills(nil), nil)
+	search := asserting[skillSearchOut](t, callTool(t, r.client, toolSkillSearch, map[string]any{"query": ""}))
+	if !search.Baseline || search.ResolvedFor == nil || len(search.ResolvedFor) != 0 {
+		t.Errorf("skillsearch baseline echo = %+v", search)
+	}
+	info := asserting[skillInfoOut](t, callTool(t, r.client, toolSkillInfo, map[string]any{
+		"names": []any{fixtureSkillName},
+	}))
+	if !info.Baseline || info.ResolvedFor == nil || len(info.ResolvedFor) != 0 {
+		t.Errorf("skillinfo baseline echo = %+v", info)
+	}
+	sk := asserting[skillOut](t, callTool(t, r.client, toolSkill, map[string]any{}))
+	if !sk.Baseline || sk.ResolvedFor == nil || len(sk.ResolvedFor) != 0 {
+		t.Errorf("skill light baseline echo = %+v", sk)
+	}
+}
+
+func TestSkillAdvisory(t *testing.T) {
+	t.Run("project behind the CLI line", func(t *testing.T) {
+		r := newSkillsRig(t, newFixtureSkills(map[string]string{coreKey: "v1.5.0"}),
+			map[string]string{coreKey: "v1.6.0"})
+		info := asserting[skillInfoOut](t, callTool(t, r.client, toolSkillInfo, map[string]any{
+			"names": []any{fixtureSkillName},
+		}))
+		want := "project pins " + coreKey + " v1.5.0; current line is v1.6.0 — consider `go get " + coreKey + "@v1.6.0`"
+		if len(info.Advisory) != 1 || info.Advisory[0] != want {
+			t.Fatalf("advisory = %v, want %q", info.Advisory, want)
+		}
+	})
+
+	t.Run("prerelease pin sits behind its own release", func(t *testing.T) {
+		r := newSkillsRig(t, newFixtureSkills(map[string]string{coreKey: "v1.6.1-beta.3"}),
+			map[string]string{coreKey: "v1.6.1"})
+		info := asserting[skillInfoOut](t, callTool(t, r.client, toolSkillInfo, map[string]any{
+			"names": []any{fixtureSkillName},
+		}))
+		if len(info.Advisory) != 1 || !strings.Contains(info.Advisory[0], "project pins "+coreKey+" v1.6.1-beta.3") {
+			t.Errorf("advisory = %v", info.Advisory)
+		}
+	})
+
+	t.Run("project ahead of the CLI line", func(t *testing.T) {
+		r := newSkillsRig(t, newFixtureSkills(map[string]string{coreKey: "v1.7.0"}),
+			map[string]string{coreKey: "v1.6.0"})
+		info := asserting[skillInfoOut](t, callTool(t, r.client, toolSkillInfo, map[string]any{
+			"names": []any{fixtureSkillName},
+		}))
+		want := "this CLI embeds skills older than the project pins (" + coreKey + " v1.6.0 vs v1.7.0) — update the CLI"
+		if len(info.Advisory) != 1 || info.Advisory[0] != want {
+			t.Fatalf("advisory = %v, want %q", info.Advisory, want)
+		}
+	})
+
+	t.Run("equal pins stay silent", func(t *testing.T) {
+		r := newSkillsRig(t, newFixtureSkills(map[string]string{coreKey: "v1.6.0"}),
+			map[string]string{coreKey: "v1.6.0"})
+		info := asserting[skillInfoOut](t, callTool(t, r.client, toolSkillInfo, map[string]any{
+			"names": []any{fixtureSkillName},
+		}))
+		if len(info.Advisory) != 0 {
+			t.Errorf("advisory = %v, want silence", info.Advisory)
+		}
+	})
+
+	t.Run("module the baseline does not pin stays silent", func(t *testing.T) {
+		r := newSkillsRig(t, newFixtureSkills(map[string]string{coreKey: "v1.5.0"}),
+			map[string]string{"github.com/gothicframework/components": "v1.3.0"})
+		info := asserting[skillInfoOut](t, callTool(t, r.client, toolSkillInfo, map[string]any{
+			"names": []any{fixtureSkillName},
+		}))
+		if len(info.Advisory) != 0 {
+			t.Errorf("advisory = %v, want silence", info.Advisory)
+		}
+	})
+
+	t.Run("no CLI baseline stays silent", func(t *testing.T) {
+		r := newSkillsRig(t, newFixtureSkills(map[string]string{coreKey: "v1.5.0"}), nil)
+		info := asserting[skillInfoOut](t, callTool(t, r.client, toolSkillInfo, map[string]any{
+			"names": []any{fixtureSkillName},
+		}))
+		if len(info.Advisory) != 0 {
+			t.Errorf("advisory = %v, want silence", info.Advisory)
+		}
+	})
+
+	t.Run("every skill tool carries the same advisory", func(t *testing.T) {
+		r := newSkillsRig(t, newFixtureSkills(map[string]string{coreKey: "v1.5.0"}),
+			map[string]string{coreKey: "v1.6.0"})
+		search := asserting[skillSearchOut](t, callTool(t, r.client, toolSkillSearch, map[string]any{"query": ""}))
+		info := asserting[skillInfoOut](t, callTool(t, r.client, toolSkillInfo, map[string]any{
+			"names": []any{fixtureSkillName},
+		}))
+		sk := asserting[skillOut](t, callTool(t, r.client, toolSkill, map[string]any{}))
+		if len(search.Advisory) != 1 || len(info.Advisory) != 1 || len(sk.Advisory) != 1 ||
+			search.Advisory[0] != info.Advisory[0] || info.Advisory[0] != sk.Advisory[0] {
+			t.Errorf("advisories = %v / %v / %v", search.Advisory, info.Advisory, sk.Advisory)
+		}
+	})
+}
+
+func TestSkillLoadSurfacesRenderFailure(t *testing.T) {
+	// A malformed :::gothic fence is a content bug: the tool answers with an
+	// error naming the skill and the 1-based body line, and serves no body.
+	broken := &fakeSkills{name: "gothic-broken", body: "text\n\n:::gothic\nnever closed\n"}
+	r := newSkillsRig(t, broken, nil)
+	res, err := r.client.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: toolSkill, Arguments: map[string]any{"names": []any{"gothic-broken"}},
+	})
+	if err != nil {
+		t.Fatalf("broken skill load: %v", err)
+	}
+	if !res.IsError {
+		t.Fatalf("a body that fails to render must be an error result, got %v", res.StructuredContent)
+	}
+	var msg string
+	for _, c := range res.Content {
+		if tc, ok := c.(*mcp.TextContent); ok {
+			msg = tc.Text
+		}
+	}
+	if !strings.Contains(msg, `skill "gothic-broken"`) || !strings.Contains(msg, "line 3") {
+		t.Errorf("the error must name the skill and the body line: %q", msg)
 	}
 }
 
@@ -949,7 +1289,7 @@ func keys(m map[string]auditFinding) []string {
 func TestReadSkillResource(t *testing.T) {
 	r := newRig(t)
 	res, err := r.client.ReadResource(context.Background(), &mcp.ReadResourceParams{
-		URI: "gothic-skill://gothic-routing",
+		URI: "gothic-skill://gothic-engine",
 	})
 	if err != nil {
 		t.Fatalf("ReadResource: %v", err)
@@ -958,8 +1298,17 @@ func TestReadSkillResource(t *testing.T) {
 		t.Fatalf("resources read returned %d contents", len(res.Contents))
 	}
 	c := res.Contents[0]
-	if c.MIMEType != "text/markdown" || !strings.Contains(c.Text, "RouteConfig") {
+	if c.MIMEType != "text/markdown" || !strings.Contains(c.Text, "Part I") {
 		t.Errorf("resource content = %+v (%d bytes)", c.MIMEType, len(c.Text))
+	}
+	// The read echoes the resolution in the contents' _meta: the real set
+	// here has no pins, so the baseline marker is on and resolved_for is the
+	// empty matrix.
+	if c.Meta["resolved_for"] == nil {
+		t.Errorf("resource _meta carries no resolved_for: %+v", c.Meta)
+	}
+	if got, _ := c.Meta["baseline"].(bool); !got {
+		t.Errorf("resource _meta baseline = %v, want true", c.Meta["baseline"])
 	}
 	// An unknown skill resource is the SDK's not-found error.
 	if _, err := r.client.ReadResource(context.Background(), &mcp.ReadResourceParams{

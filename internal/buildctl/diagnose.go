@@ -30,7 +30,7 @@ var diagTable = []diagEntry{
 		diag: "A text node in a .templ file starts with the keyword `for`/`if`; " +
 			"the templ grammar reads that position as the start of a Go statement, not text.",
 		fix:   "Write the text as a Go expression instead: { \"for …\" } — or start the text node with something that is not a statement keyword.",
-		skill: "gothic-routing",
+		skill: "gothic-pages",
 	},
 	{
 		// An //go:embed directive authored inside templ text is copied into
@@ -38,7 +38,7 @@ var diagTable = []diagEntry{
 		match: regexp.MustCompile(`(?i)go:embed.*\b(misplaced|cannot apply|invalid|directive)\b|\b(misplaced|cannot apply|invalid)\b.*go:embed`),
 		diag:  "A `//go:embed` directive was authored inside a .templ file; templ copied the comment into the generated Go code, where the directive does not apply.",
 		fix:   "Move the //go:embed to a plain .go file in the same package (the embed.FS var belongs there), and reference the loaded value from the templ component.",
-		skill: "gothic-invariants",
+		skill: "gothic-engine",
 	},
 	{
 		// A TinyGo build failing at net/http: a package pulled into the WASM
@@ -47,7 +47,7 @@ var diagTable = []diagEntry{
 		match: regexp.MustCompile(`(?i)net[/\\]http.*(not available|not supported|unsupported|TinyGo)|(not available|not supported|unsupported|TinyGo).*net[/\\]http`),
 		diag:  "A package reachable from a ClientSideState — most often a Decode[T]/Encode[T] DTO living in a package that imports net/http — drags net/http into the TinyGo WASM build, which cannot compile it.",
 		fix:   "Move the DTO into a leaf package with no net/http dependency (e.g. src/shared); keep the handlers in src/api. Do not switch the page to WasmCompiler: routes.Golang for this — the DTO is the fix.",
-		skill: "gothic-typed-fetch-json",
+		skill: "gothic-pages",
 	},
 	{
 		// A topic accessor used before topic_gen.go exists: topic-stub
@@ -55,7 +55,7 @@ var diagTable = []diagEntry{
 		match: regexp.MustCompile(`(?i)undefined: \w*[Tt]opic\b`),
 		diag:  "A topic accessor was referenced before src/topics/topic_gen.go existed: topic-stub generation must run before the page scan.",
 		fix:   "Regenerate the topic stubs first — Sync/BuildTopics runs PregenerateTopicStubs before the scan; from the CLI run `gothic wasm`.",
-		skill: "gothic-wasm-state-topics",
+		skill: "gothic-pages",
 	},
 	{
 		// Local import resolution: a missing replace directive, an un-tidied
@@ -63,7 +63,7 @@ var diagTable = []diagEntry{
 		match: regexp.MustCompile(`(?i)no required module provides package|missing go\.sum entry|no go\.mod file|updates to go\.mod needed|does not contain modules listed in go\.work|no matching versions of`),
 		diag:  "A local project package could not be resolved: the import has no module resolution (missing replace directive), `go mod tidy` has not run for the new import, or the build ran with GOWORK=off against a module only the workspace can resolve.",
 		fix:   "Check the module's go.mod: add `replace <module> => ../<module>` for the missing sibling, run `go mod tidy` for new imports, and drop GOWORK=off when building from the dev harness.",
-		skill: "gothic-invariants",
+		skill: "gothic-engine",
 	},
 	{
 		// The tree-shaker's own errors: package-level var and init() cannot
@@ -71,7 +71,7 @@ var diagTable = []diagEntry{
 		match: regexp.MustCompile(`(?i)package-level var|init\(\) functions cannot be inlined`),
 		diag:  "ClientSideState references a package-level `var` (or depends on `init()`), which cannot be tree-shaken into the WASM binary: vars may have side effects or depend on package initialization.",
 		fix:   "Move the declaration inside the ClientSideState body, or restate it as a `const` / `func` (those are tree-shaken transitively).",
-		skill: "gothic-wasm-state-topics",
+		skill: "gothic-pages",
 	},
 }
 

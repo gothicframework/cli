@@ -61,8 +61,8 @@ func TestLoadAllBaseline(t *testing.T) {
 
 // TestLoadAndInfoUnknownNames skipped — unknown names are omitted, in order.
 func TestLoadAndInfoUnknownNames(t *testing.T) {
-	docs := Load([]string{"gothic-routing", "nope", "gothic-invariants"})
-	if len(docs) != 2 || docs[0].Name != "gothic-routing" || docs[1].Name != "gothic-invariants" {
+	docs := Load([]string{"gothic-philosophy", "nope", "gothic-engine"})
+	if len(docs) != 2 || docs[0].Name != "gothic-philosophy" || docs[1].Name != "gothic-engine" {
 		t.Fatalf("Load with an unknown name = %+v, want the two known docs in order", docs)
 	}
 	infos := Info([]string{"nope"})
@@ -72,12 +72,12 @@ func TestLoadAndInfoUnknownNames(t *testing.T) {
 }
 
 func TestInfoReturnsContract(t *testing.T) {
-	infos := Info([]string{"gothic-routing"})
+	infos := Info([]string{"gothic-engine"})
 	if len(infos) != 1 {
 		t.Fatalf("Info returned %d entries, want 1", len(infos))
 	}
 	info := infos[0]
-	if info.Name != "gothic-routing" || info.Description == "" {
+	if info.Name != "gothic-engine" || info.Description == "" {
 		t.Errorf("Info fields wrong: %+v", info)
 	}
 	if !strings.Contains(info.AppliesTo, "core@") {
@@ -89,14 +89,12 @@ func TestInfoReturnsContract(t *testing.T) {
 // selects exactly the skills whose applies_to is satisfied.
 func TestPinMatrixSelection(t *testing.T) {
 	want := []string{
-		"gothic-config-and-env",
-		"gothic-deploy-aws",
-		"gothic-htmx",
-		"gothic-invariants",
-		"gothic-page-essentials",
-		"gothic-routing",
-		"gothic-typed-fetch-json",
-		"gothic-wasm-state-topics",
+		"gothic-config-deploy",
+		"gothic-dev-mcp",
+		"gothic-engine",
+		"gothic-pages",
+		"gothic-philosophy",
+		"gothic-seo-geo",
 	}
 	names := func(refs []Ref) []string {
 		var out []string
@@ -137,8 +135,9 @@ func TestPinMatrixSelection(t *testing.T) {
 				"github.com/gothicframework/components":  "v1.3.0",
 				"github.com/gothicframework/middlewares": "v1.3.0",
 			},
-			// gothic-invariants declares no constraints, so it always applies.
-			want: []string{"gothic-htmx", "gothic-invariants"},
+			// gothic-dev-mcp and gothic-philosophy declare no constraints, so
+		// they always apply.
+			want: []string{"gothic-dev-mcp", "gothic-philosophy"},
 		},
 		{
 			name: "core below the minimum excludes every gated skill",
@@ -147,14 +146,14 @@ func TestPinMatrixSelection(t *testing.T) {
 				"github.com/gothicframework/components":  "v1.3.0",
 				"github.com/gothicframework/middlewares": "v1.3.0",
 			},
-			want: []string{"gothic-htmx", "gothic-invariants"},
+			want: []string{"gothic-dev-mcp", "gothic-philosophy"},
 		},
 		{
 			name: "missing core pin excludes every skill constraining core",
 			pins: map[string]string{
 				"github.com/gothicframework/components": "v1.3.0",
 			},
-			want: []string{"gothic-htmx", "gothic-invariants"},
+			want: []string{"gothic-dev-mcp", "gothic-philosophy"},
 		},
 		{
 			name: "missing middlewares pin excludes only the skills that constrain it",
@@ -163,12 +162,9 @@ func TestPinMatrixSelection(t *testing.T) {
 				"github.com/gothicframework/components": "v1.3.0",
 			},
 			want: []string{
-				"gothic-htmx",
-				"gothic-invariants",
-				"gothic-page-essentials",
-				"gothic-routing",
-				"gothic-typed-fetch-json",
-				"gothic-wasm-state-topics",
+				"gothic-dev-mcp",
+				"gothic-engine",
+				"gothic-philosophy",
 			},
 		},
 		{
@@ -178,7 +174,7 @@ func TestPinMatrixSelection(t *testing.T) {
 				"github.com/gothicframework/components":  "v1.3.0",
 				"github.com/gothicframework/middlewares": "v1.3.0",
 			},
-			want: []string{"gothic-htmx", "gothic-invariants"},
+			want: []string{"gothic-dev-mcp", "gothic-philosophy"},
 		},
 	}
 
@@ -201,14 +197,15 @@ func TestSearchFiltersApplicableSet(t *testing.T) {
 	}
 
 	// Case-insensitive substring over name + description.
-	got := Search("TOPICS")
-	if len(got) == 0 || got[0].Name != "gothic-wasm-state-topics" {
-		t.Errorf("Search(\"TOPICS\") = %+v, want gothic-wasm-state-topics first", got)
+	got := Search("two doors")
+	if len(got) == 0 || got[0].Name != "gothic-engine" {
+		t.Errorf("Search(\"two doors\") = %+v, want gothic-engine first", got)
 	}
 
 	// Discovery is version-gated: a v2 core leaves only the unconstrained skills.
 	gated := New(map[string]string{"core": "v2.0.0"})
-	if got := gated.Search(""); len(got) != 2 || got[0].Name != "gothic-htmx" || got[1].Name != "gothic-invariants" {
+	if got := gated.Search(""); len(got) != 2 || got[0].Name != "gothic-dev-mcp" ||
+		got[1].Name != "gothic-philosophy" {
 		t.Errorf("v2-core Search(\"\") = %+v, want only the unconstrained skills", got)
 	}
 	if got := gated.Search("routing"); len(got) != 0 {
