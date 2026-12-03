@@ -457,6 +457,10 @@ func parseGCPProvider(fset *token.FileSet, v ast.Expr) (cli.GCPProvider, error) 
 			if s, ok := stringLit(kv.Value); ok {
 				gcp.Region = s
 			}
+		case "DNSZone":
+			if s, ok := stringLit(kv.Value); ok {
+				gcp.DNSZone = s
+			}
 		case "Serving":
 			name := providerIdentName(kv.Value)
 			switch name {

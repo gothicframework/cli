@@ -18,6 +18,7 @@ var Config = gothic.Config{
 			GCP: gothic.GCPProvider{
 				Project: "my-app-prod",
 				Region:  "southamerica-east1",
+				DNSZone: "example-com",
 				Serving: gothic.GCPCloudRunBasic,
 				Stages: map[string]gothic.GCPStage{
 					"dev": {

@@ -344,6 +344,140 @@ func TestGcpDomainMappingGatedOnCustomDomain(t *testing.T) {
 	}
 }
 
+// TestGcpDNSZoneWritesRecordSets verifies the DNSZone path: with a declared
+// pre-existing Cloud DNS zone the stack generates the stage domain's record
+// sets (the GCP HostedZoneId analog) plus the zone data source; without the
+// zone, and with the zone but no CustomDomain, nothing DNS-related is
+// generated and the zone is never referenced.
+func TestGcpDNSZoneWritesRecordSets(t *testing.T) {
+	g := NewGenerator()
+	sub := config.Env("gothic.bestlocalai.deals")
+
+	// Basic profile + zone + subdomain domain: CNAME record set, apex A/AAAA
+	// gated on the plan-time dns_name equality, and the zone data source.
+	workDir := t.TempDir()
+	params := gcpParams(workDir)
+	params.GcpDNSZone = "bestlocalai-deals"
+	params.CustomDomain = &sub
+	if err := g.Prepare(workDir, params); err != nil {
+		t.Fatalf("Prepare basic+zone: %v", err)
+	}
+	res := readJSONFile(t, filepath.Join(workDir, "resources.tf.json"))
+	records, ok := res["resource"].(map[string]any)["google_dns_record_set"].(map[string]any)
+	if !ok {
+		t.Fatal("basic+zone: google_dns_record_set resource missing")
+	}
+	for _, name := range []string{"basic_apex_a", "basic_apex_aaaa", "basic_sub_cname"} {
+		if _, ok := records[name]; !ok {
+			t.Errorf("basic+zone: record set %s missing", name)
+		}
+	}
+	cname := records["basic_sub_cname"].(map[string]any)
+	if cname["type"] != "CNAME" {
+		t.Errorf("basic_sub_cname type = %v, want CNAME", cname["type"])
+	}
+	if cname["managed_zone"] != "${var.gcp_dns_zone}" {
+		t.Errorf("basic_sub_cname managed_zone = %v, want ${var.gcp_dns_zone}", cname["managed_zone"])
+	}
+	if cname["name"] != "${local.custom_domain}." {
+		t.Errorf("basic_sub_cname name = %v, want ${local.custom_domain}.", cname["name"])
+	}
+	if got := cname["rrdatas"]; !equalStrings(got, []string{"ghs.googlehosted.com."}) {
+		t.Errorf("basic_sub_cname rrdatas = %v, want [ghs.googlehosted.com.]", got)
+	}
+	apexA := records["basic_apex_a"].(map[string]any)
+	if apexA["type"] != "A" {
+		t.Errorf("basic_apex_a type = %v, want A", apexA["type"])
+	}
+	want := "${\"${local.custom_domain}.\" == data.google_dns_managed_zone.user_zone.dns_name ? 1 : 0}"
+	if apexA["count"] != want {
+		t.Errorf("basic_apex_a count = %v, want %q", apexA["count"], want)
+	}
+	data, ok := res["data"].(map[string]any)["google_dns_managed_zone"].(map[string]any)["user_zone"].(map[string]any)
+	if !ok {
+		t.Fatal("basic+zone: google_dns_managed_zone data source missing")
+	}
+	if data["name"] != "${var.gcp_dns_zone}" || data["project"] != "${var.project}" {
+		t.Errorf("zone data source = %v, want name=${var.gcp_dns_zone} project=${var.project}", data)
+	}
+	vars := readJSONFile(t, filepath.Join(workDir, "gothic_vars.auto.tfvars.json"))
+	if vars["gcp_dns_zone"] != "bestlocalai-deals" {
+		t.Errorf("tfvars gcp_dns_zone = %v, want bestlocalai-deals", vars["gcp_dns_zone"])
+	}
+
+	// CDN profile + zone: a single A record at the load balancer's reserved IP.
+	workDir = t.TempDir()
+	params = gcpParams(workDir)
+	params.Serving = config.GCPCDNWithLoadBalancer
+	params.GcpDNSZone = "bestlocalai-deals"
+	params.CustomDomain = &sub
+	if err := g.Prepare(workDir, params); err != nil {
+		t.Fatalf("Prepare cdn+zone: %v", err)
+	}
+	res = readJSONFile(t, filepath.Join(workDir, "resources.tf.json"))
+	records = res["resource"].(map[string]any)["google_dns_record_set"].(map[string]any)
+	if len(records) != 1 {
+		t.Fatalf("cdn+zone: record set count = %d, want 1 (%v)", len(records), records)
+	}
+	lb := records["cdn_lb"].(map[string]any)
+	if lb["type"] != "A" {
+		t.Errorf("cdn_lb type = %v, want A", lb["type"])
+	}
+	if got := lb["rrdatas"]; !equalStrings(got, []string{"${google_compute_global_address.lb_ip.address}"}) {
+		t.Errorf("cdn_lb rrdatas = %v, want [${google_compute_global_address.lb_ip.address}]", got)
+	}
+
+	// No zone declared: no record sets and no zone data source, even with a
+	// CustomDomain (the outputs-only contract stays).
+	workDir = t.TempDir()
+	params = gcpParams(workDir)
+	params.CustomDomain = &sub
+	if err := g.Prepare(workDir, params); err != nil {
+		t.Fatalf("Prepare basic without zone: %v", err)
+	}
+	res = readJSONFile(t, filepath.Join(workDir, "resources.tf.json"))
+	if _, ok := res["resource"].(map[string]any)["google_dns_record_set"]; ok {
+		t.Error("no zone: google_dns_record_set must be absent")
+	}
+	if docData, ok := res["data"]; ok {
+		if _, ok := docData.(map[string]any)["google_dns_managed_zone"]; ok {
+			t.Error("no zone: google_dns_managed_zone data source must be absent")
+		}
+	}
+
+	// Zone declared but the stage serves no CustomDomain: nothing DNS-related
+	// is generated (the zone stays untouched).
+	workDir = t.TempDir()
+	params = gcpParams(workDir)
+	params.GcpDNSZone = "bestlocalai-deals"
+	if err := g.Prepare(workDir, params); err != nil {
+		t.Fatalf("Prepare zone without domain: %v", err)
+	}
+	res = readJSONFile(t, filepath.Join(workDir, "resources.tf.json"))
+	if _, ok := res["resource"].(map[string]any)["google_dns_record_set"]; ok {
+		t.Error("zone without CustomDomain: google_dns_record_set must be absent")
+	}
+	if docData, ok := res["data"]; ok {
+		if _, ok := docData.(map[string]any)["google_dns_managed_zone"]; ok {
+			t.Error("zone without CustomDomain: google_dns_managed_zone data source must be absent")
+		}
+	}
+}
+
+// equalStrings reports whether v (a JSON-decoded []interface{}) equals want.
+func equalStrings(v any, want []string) bool {
+	got, ok := v.([]interface{})
+	if !ok || len(got) != len(want) {
+		return false
+	}
+	for i, e := range got {
+		if s, ok := e.(string); !ok || s != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // TestGcpRejectsSSMSecretsSources verifies that GCP env/domain values sourced
 // from SSM or Secrets Manager fail generation loudly instead of emitting AWS
 // data sources into a google-only stack.

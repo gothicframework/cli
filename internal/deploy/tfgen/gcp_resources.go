@@ -28,6 +28,8 @@ import (
 //   - params.EnvVars  → the container's environment (on top of GOTHIC_PROVIDER)
 //   - params.Serving → which profile's edge exists
 //   - params.CustomDomain → basic: domain mapping; CDN: managed cert domain
+//   - params.GcpDNSZone → the stage domain's DNS record set written into the
+//     user's pre-existing Cloud DNS zone (both profiles; AWS HostedZoneId analog)
 //   - params.Project/Region → provider wiring (main.tf.json)
 //
 // Key differences from AWS:
@@ -54,6 +56,7 @@ func GcpResources(params TfGenParams) map[string]interface{} {
 	}
 	if params.Serving == config.GCPCDNWithLoadBalancer {
 		addGcpCdnStack(resources)
+		addGcpDNSRecordSets(resources, params)
 		return resources
 	}
 
@@ -86,6 +89,11 @@ func GcpResources(params TfGenParams) map[string]interface{} {
 			},
 		}
 	}
+
+	// The stage domain's DNS records, written into the user's pre-existing
+	// Cloud DNS zone when the config declares one (no-op otherwise: the
+	// stage outputs carry the records to create by hand).
+	addGcpDNSRecordSets(resources, params)
 
 	return resources
 }
@@ -262,6 +270,72 @@ func addGcpCdnStack(resources map[string]interface{}) {
 	}
 }
 
+// addGcpDNSRecordSets writes the stage domain's DNS records into the user's
+// pre-existing Cloud DNS managed zone (Deploy.Providers.GCP.DNSZone, the
+// zone's NAME in the Cloud DNS project, the GCP equivalent of the AWS
+// HostedZoneId path). The zone belongs to the user: the stack never creates a
+// zone and never touches nameservers; it only writes, and on delete destroys,
+// the record set that serves the stage domain. No-op unless the config
+// declares BOTH the zone and a CustomDomain: DNS managed outside Cloud DNS is
+// never touched, and the stage outputs keep telling what to point where.
+//
+// The record shape follows the serving profile:
+//   - CDN: one A record at the load balancer's reserved IP.
+//   - Basic: the Cloud Run domain mapping's serving records. A zone apex
+//     domain (the domain equals the zone's dns_name) gets Cloud Run's apex
+//     A/AAAA records; a subdomain gets the ghs.googlehosted.com CNAME. The
+//     apex test reads the zone's real dns_name through the
+//     google_dns_managed_zone data source, which depends only on vars and is
+//     therefore resolvable at plan time (count needs that).
+func addGcpDNSRecordSets(resources map[string]interface{}, params TfGenParams) {
+	if params.GcpDNSZone == "" || params.CustomDomain == nil {
+		return
+	}
+	if params.Serving == config.GCPCDNWithLoadBalancer {
+		resources["google_dns_record_set"] = map[string]interface{}{
+			"cdn_lb": map[string]interface{}{
+				"name":         "${local.custom_domain}.",
+				"managed_zone": "${var.gcp_dns_zone}",
+				"type":         "A",
+				"ttl":          300,
+				"rrdatas":      []interface{}{"${google_compute_global_address.lb_ip.address}"},
+			},
+		}
+		return
+	}
+	apexCount := `${"${local.custom_domain}." == data.google_dns_managed_zone.user_zone.dns_name ? 1 : 0}`
+	subCount := `${"${local.custom_domain}." != data.google_dns_managed_zone.user_zone.dns_name ? 1 : 0}`
+	resources["google_dns_record_set"] = map[string]interface{}{
+		// Zone apex: Cloud Run's well-known apex load-balancer addresses
+		// (what the domain mapping would otherwise ask the user to create).
+		"basic_apex_a": map[string]interface{}{
+			"count":        apexCount,
+			"name":         "${local.custom_domain}.",
+			"managed_zone": "${var.gcp_dns_zone}",
+			"type":         "A",
+			"ttl":          300,
+			"rrdatas":      []interface{}{"216.239.32.21", "216.239.34.21", "216.239.36.21"},
+		},
+		"basic_apex_aaaa": map[string]interface{}{
+			"count":        apexCount,
+			"name":         "${local.custom_domain}.",
+			"managed_zone": "${var.gcp_dns_zone}",
+			"type":         "AAAA",
+			"ttl":          300,
+			"rrdatas":      []interface{}{"2001:4860:4802:32::78", "2001:4860:4802:34::78", "2001:4860:4802:36::78"},
+		},
+		// Subdomain: the standard Google-hosted CNAME.
+		"basic_sub_cname": map[string]interface{}{
+			"count":        subCount,
+			"name":         "${local.custom_domain}.",
+			"managed_zone": "${var.gcp_dns_zone}",
+			"type":         "CNAME",
+			"ttl":          300,
+			"rrdatas":      []interface{}{"ghs.googlehosted.com."},
+		},
+	}
+}
+
 // gcpEnvList builds the container's env list: every config ENV entry resolved
 // through local.env_vars (raw values land here as plain strings; GCP rejects
 // SSM/Secrets Manager sources at resolution time), plus GOTHIC_PROVIDER
@@ -295,19 +369,34 @@ func gcpEnvList(params TfGenParams) []interface{} {
 }
 
 // GcpDataSources returns the data sources the stack needs. The project data
-// source carries the project NUMBER, which builds the load balancer's service
-// agent (the only identity allowed to invoke the app on the CDN profile).
+// source (CDN profile) carries the project NUMBER, which builds the load
+// balancer's service agent (the only identity allowed to invoke the app). The
+// managed-zone data source (basic profile + declared DNSZone + CustomDomain)
+// resolves the zone's dns_name so the generated record sets can tell a zone
+// apex from a subdomain; it depends only on vars, so its values are known at
+// plan time. The CDN profile's record is always the LB IP's A record, so it
+// never consults the zone.
 func GcpDataSources(params TfGenParams) map[string]interface{} {
-	if params.Serving != config.GCPCDNWithLoadBalancer {
-		return nil
-	}
-	return map[string]interface{}{
-		"google_project": map[string]interface{}{
+	data := map[string]interface{}{}
+	if params.Serving == config.GCPCDNWithLoadBalancer {
+		data["google_project"] = map[string]interface{}{
 			"project": map[string]interface{}{
 				"project_id": "${var.project}",
 			},
-		},
+		}
 	}
+	if params.GcpDNSZone != "" && params.CustomDomain != nil && params.Serving == config.GCPCloudRunBasic {
+		data["google_dns_managed_zone"] = map[string]interface{}{
+			"user_zone": map[string]interface{}{
+				"name":    "${var.gcp_dns_zone}",
+				"project": "${var.project}",
+			},
+		}
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	return data
 }
 
 // WriteGcpResources writes resources.tf.json into workDir from GcpResources.

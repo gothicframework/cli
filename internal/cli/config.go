@@ -124,6 +124,7 @@ type EnvVariables struct {
 type GCPProvider struct {
 	Project       string            `json:"project"`
 	Region        string            `json:"region"`
+	DNSZone       string            `json:"dnsZone"`
 	Serving       config.GCPServing `json:"serving"`
 	ServerMemory  int               `json:"serverMemory"`
 	ServerCPUs    int               `json:"serverCPUs"`

@@ -37,7 +37,12 @@ type TfGenParams struct {
 	GcpServerTimeout int
 	// GcpProject is the GCP project ID the GCP stack deploys into (the google
 	// provider's project argument). AWS stacks ignore it.
-	GcpProject    string
+	GcpProject string
+	// GcpDNSZone is the name of a pre-existing Cloud DNS managed zone the stack
+	// may write the stage's DNS records into (Deploy.Providers.GCP.DNSZone).
+	// Empty means DNS lives outside Cloud DNS: the stack writes no records.
+	// AWS stacks ignore it.
+	GcpDNSZone    string
 	ProjectName   string
 	Stage         string
 	Suffix        string
@@ -201,6 +206,7 @@ func (g *Generator) writeGcpVars(workDir string, params TfGenParams, enableDomai
 		"suffix":       params.Suffix,
 		"region":       params.Region,
 		"project":      params.GcpProject,
+		"gcp_dns_zone": params.GcpDNSZone,
 		"service_name": params.LambdaName,
 		"bucket_name":  params.BucketName,
 		"state_bucket": params.StateBucket,

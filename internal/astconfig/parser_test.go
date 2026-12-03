@@ -244,6 +244,9 @@ func TestParseGCPProvider(t *testing.T) {
 	if gcp.Region != "southamerica-east1" {
 		t.Errorf("Region = %q, want southamerica-east1", gcp.Region)
 	}
+	if gcp.DNSZone != "example-com" {
+		t.Errorf("DNSZone = %q, want example-com", gcp.DNSZone)
+	}
 	dev, ok := gcp.Stages["dev"]
 	if !ok {
 		t.Fatal("stage dev was not parsed")

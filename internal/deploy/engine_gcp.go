@@ -108,6 +108,7 @@ func (e *GcpEngine) Prepare(ctx context.Context, stage string) error {
 		GcpServerCPUs:    gcp.ServerCPUs,
 		GcpServerTimeout: gcp.ServerTimeout,
 		GcpProject:       gcp.Project,
+		GcpDNSZone:       gcp.DNSZone,
 		ProjectName: c.ProjectName,
 		Stage:       e.stage,
 		Suffix:      e.suffix,
