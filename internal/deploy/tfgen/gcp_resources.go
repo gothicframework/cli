@@ -85,6 +85,12 @@ func GcpResources(params TfGenParams) map[string]interface{} {
 				"count":    "${var.enable_domain_mapping ? 1 : 0}",
 				"location": "${var.region}",
 				"name":     "${local.custom_domain}",
+				// Knative metadata: the namespace must equal the project ID
+				// (or number) on managed Cloud Run; the object's name IS the
+				// domain, carried by the top-level name attribute.
+				"metadata": map[string]interface{}{
+					"namespace": "${var.project}",
+				},
 				"spec": map[string]interface{}{
 					"route_name": "${google_cloud_run_service.main.name}",
 				},
