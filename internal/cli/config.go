@@ -61,7 +61,7 @@ type RuntimeConfig struct {
 }
 
 // Provider mirrors config.Provider: the internal enum the AST parser produces to
-// select a deploy provider. AWS is the zero value / only supported value in v3.
+// select a deploy provider. AWS is the zero value; GCP is the second value.
 type Provider int
 
 const (

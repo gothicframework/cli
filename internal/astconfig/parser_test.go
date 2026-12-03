@@ -209,7 +209,7 @@ func TestParseProviderDefaultsToAWS(t *testing.T) {
 	}
 }
 
-// TestParseUnknownProvider ensures an unsupported provider name (e.g. gothic.GCP)
+// TestParseUnknownProvider ensures an unsupported provider name (e.g. gothic.Azure)
 // is rejected with a clear error naming the valid providers.
 func TestParseUnknownProvider(t *testing.T) {
 	_, err := Parse("testdata/badprovider")
@@ -218,6 +218,47 @@ func TestParseUnknownProvider(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "unknown deploy provider") {
 		t.Errorf("error = %q, want it to contain %q", err.Error(), "unknown deploy provider")
+	}
+}
+
+// TestParseGCPProvider ensures a full GCP selection parses end to end: the
+// provider selector, the project/region and the per-stage settings land in the
+// internal mirror types.
+func TestParseGCPProvider(t *testing.T) {
+	cfg, err := Parse("testdata/gcpprovider")
+	if err != nil {
+		t.Fatalf("Parse returned error: %v", err)
+	}
+	if cfg.Deploy == nil {
+		t.Fatal("Deploy is nil")
+	}
+	if cfg.Deploy.Provider != cli.GCP {
+		t.Errorf("Provider = %d, want GCP (%d)", cfg.Deploy.Provider, cli.GCP)
+	}
+	gcp := cfg.Deploy.Providers.GCP
+	if gcp.Project != "my-app-prod" {
+		t.Errorf("Project = %q, want my-app-prod", gcp.Project)
+	}
+	if gcp.Region != "southamerica-east1" {
+		t.Errorf("Region = %q, want southamerica-east1", gcp.Region)
+	}
+	dev, ok := gcp.Stages["dev"]
+	if !ok {
+		t.Fatal("stage dev was not parsed")
+	}
+	if dev.ENV["PORT"].Source != config.RawEnv || dev.ENV["PORT"].Value != "8080" {
+		t.Errorf("dev ENV PORT = %+v, want raw gothic.Env(\"8080\")", dev.ENV["PORT"])
+	}
+	prod, ok := gcp.Stages["prod"]
+	if !ok {
+		t.Fatal("stage prod was not parsed")
+	}
+	if prod.CustomDomain == nil || prod.CustomDomain.Source != config.RawEnv || prod.CustomDomain.Value != "app.example.com" {
+		t.Errorf("prod CustomDomain = %+v, want raw gothic.Env(\"app.example.com\")", prod.CustomDomain)
+	}
+	// Nothing was declared under Providers.AWS, so the AWS subtree stays empty.
+	if len(cfg.Deploy.Providers.AWS.Stages) != 0 {
+		t.Errorf("AWS stages = %d, want 0", len(cfg.Deploy.Providers.AWS.Stages))
 	}
 }
 

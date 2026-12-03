@@ -224,9 +224,10 @@ func parseRuntime(v ast.Expr) cli.RuntimeConfig {
 	return rc
 }
 
-// parseProvider maps a Provider selector (e.g. gothic.AWS) or bare identifier
-// (AWS) to the internal cli.Provider. Because there is no type-checker, it keys
-// off the trailing identifier NAME. Unknown names are rejected with a clear error.
+// parseProvider maps a Provider selector (e.g. gothic.AWS, gothic.GCP) or a bare
+// identifier (AWS, GCP) to the internal cli.Provider. Because there is no
+// type-checker, it keys off the trailing identifier NAME. Unknown names are
+// rejected with a clear error.
 func parseProvider(fset *token.FileSet, v ast.Expr) (cli.Provider, error) {
 	name := providerIdentName(v)
 	if name == "" {
@@ -237,8 +238,10 @@ func parseProvider(fset *token.FileSet, v ast.Expr) (cli.Provider, error) {
 	switch name {
 	case "AWS":
 		return cli.AWS, nil
+	case "GCP":
+		return cli.GCP, nil
 	default:
-		return cli.AWS, fmt.Errorf("unknown deploy provider %q at %s: valid providers are gothic.AWS", name, fset.Position(v.Pos()))
+		return cli.AWS, fmt.Errorf("unknown deploy provider %q at %s: valid providers are gothic.AWS, gothic.GCP", name, fset.Position(v.Pos()))
 	}
 }
 
@@ -254,8 +257,8 @@ func providerIdentName(e ast.Expr) string {
 	return ""
 }
 
-// parseProviders walks Providers{AWS: gothic.AWSProvider{...}} and extracts the
-// AWS-specific deploy settings (memory, timeout, region, profile, stages).
+// parseProviders walks Providers{AWS: gothic.AWSProvider{...}, GCP: gothic.GCPProvider{...}}
+// and extracts each provider's deploy settings into the internal mirror types.
 func parseProviders(fset *token.FileSet, v ast.Expr) (cli.Providers, error) {
 	providers := cli.Providers{}
 	lit, ok := compositeLit(v)
@@ -267,12 +270,19 @@ func parseProviders(fset *token.FileSet, v ast.Expr) (cli.Providers, error) {
 		if !ok {
 			continue
 		}
-		if identName(kv.Key) == "AWS" {
+		switch identName(kv.Key) {
+		case "AWS":
 			aws, err := parseAWSProvider(fset, kv.Value)
 			if err != nil {
 				return providers, err
 			}
 			providers.AWS = aws
+		case "GCP":
+			gcp, err := parseGCPProvider(fset, kv.Value)
+			if err != nil {
+				return providers, err
+			}
+			providers.GCP = gcp
 		}
 	}
 	return providers, nil
@@ -320,6 +330,99 @@ func parseAWSProvider(fset *token.FileSet, v ast.Expr) (cli.AWSProvider, error) 
 		}
 	}
 	return aws, nil
+}
+
+// parseGCPProvider extracts the GCP deploy settings from a gothic.GCPProvider
+// composite literal: the project ID, the region and the per-stage map. GCP has
+// no profile or credentials field (auth is ADC + gcloud at deploy time), and
+// unrecognized fields (the CDN caching knobs, not wired into the generated
+// stack yet) follow the static-literal contract and are ignored.
+func parseGCPProvider(fset *token.FileSet, v ast.Expr) (cli.GCPProvider, error) {
+	gcp := cli.GCPProvider{}
+	lit, ok := compositeLit(v)
+	if !ok {
+		return gcp, nil
+	}
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		switch identName(kv.Key) {
+		case "Project":
+			if s, ok := stringLit(kv.Value); ok {
+				gcp.Project = s
+			}
+		case "Region":
+			if s, ok := stringLit(kv.Value); ok {
+				gcp.Region = s
+			}
+		case "Stages":
+			stages, err := parseGCPStages(fset, kv.Value)
+			if err != nil {
+				return gcp, err
+			}
+			gcp.Stages = stages
+		}
+	}
+	return gcp, nil
+}
+
+// parseGCPStages walks map[string]gothic.GCPStage{...} into cli.GCPStageEnv
+// values. A GCP stage carries the custom domain (source-aware EnvValue) and the
+// ENV map; there are no HostedZoneId/CertificateArn/WafArn equivalents.
+func parseGCPStages(fset *token.FileSet, v ast.Expr) (map[string]cli.GCPStageEnv, error) {
+	lit, ok := compositeLit(v)
+	if !ok {
+		return nil, nil
+	}
+	stages := map[string]cli.GCPStageEnv{}
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		stageName, ok := stringLit(kv.Key)
+		if !ok {
+			continue
+		}
+		stage, err := parseGCPStage(fset, kv.Value)
+		if err != nil {
+			return nil, err
+		}
+		stages[stageName] = stage
+	}
+	return stages, nil
+}
+
+// parseGCPStage reads one gothic.GCPStage literal (CustomDomain + ENV).
+func parseGCPStage(fset *token.FileSet, v ast.Expr) (cli.GCPStageEnv, error) {
+	stage := cli.GCPStageEnv{}
+	lit, ok := compositeLit(v)
+	if !ok {
+		return stage, nil
+	}
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		switch identName(kv.Key) {
+		case "CustomDomain":
+			if val, ok, err := parseEnvValue(fset, kv.Value); err != nil {
+				return stage, err
+			} else if ok {
+				stage.CustomDomain = &val
+			}
+		case "ENV":
+			env, err := parseEnv(fset, kv.Value)
+			if err != nil {
+				return stage, err
+			}
+			stage.ENV = env
+		}
+	}
+	return stage, nil
 }
 
 // parseCDN reads a gothic.CDNConfig literal into config.CDNConfig. Each sub-field
