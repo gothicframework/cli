@@ -134,12 +134,28 @@ speed and a better LCP, which is an SEO input.
 OptimizedImageProps{IsFirstLoad: true, ImgName: "hero", ImgExtension: "webp", Alt: "...", Priority: true}
 ```
 
-- Run `gothic optimize-images` to generate the `blurred`/`original`
-  variants the two-phase loader swaps between: it scans `./optimize/` at
-  the project root and writes `public/<name>/original.*` + `blurred.*`
-  (the PNG-in-.webp bloat is fixed; real lossy WebP). Quality:
-  `--quality` overrides the `OptimizeImages.Quality` config field
-  (default 80; `LowResolutionRate` defaults to 20).
+- **The image workflow, end to end**:
+
+  1. Drop the source image into `./optimize/` at the project root
+     (the folder exists in every scaffold; `.png`, `.jpg`, `.jpeg`,
+     `.webp` are accepted; WebP recommended, sized close to its
+     display size).
+  2. Run `make optimize-images` (the scaffold target) or
+     `gothic optimize-images` directly (`-q <n>` overrides the encode
+     quality for the run); rerun it after editing a source, the
+     variants are regenerated.
+  3. Every `optimize/<name>.<ext>` becomes `public/<name>/` holding
+     `original.<ext>` + `blurred.<ext>`, one folder per image named
+     after it. The original re-encodes lossy at the configured quality
+     (JPEG and WebP; PNG stays lossless); the blurred placeholder keeps
+     the source's extension, resized to `LowResolutionRate`% of both
+     dimensions and encoded at a fixed low quality.
+  4. Reference it with the keyed `OptimizedImageProps` literal above:
+     `ImgExtension` is the source's extension without the dot and
+     drives both the blurred and the original URL.
+  5. Tune the knobs in gothic.config.go (`OptimizeImages.Quality`,
+     default 80; `OptimizeImages.LowResolutionRate`, default 20): the
+     config table lives in `gothic-config-deploy`.
 
 ### SEO: the server-rendered truth
 
@@ -397,7 +413,7 @@ the 404 page receives `nil` here.
 static core asset (`gothic-core.wasm`) and `window.htmx` is installed at
 page boot. There is no htmx JS file to load, serve, or pin;
 `window.htmx.version` reports the upstream string. This section covers the
-**htmx-go v4 surface (htmx 4.0.0)**.
+**htmx-go v4 surface (htmx 4.0.2)**.
 
 The Go side of a page (stateful WASM components) binds htmx events through
 `core/wasm/wasm-runtime/runtime`: `HTMX.On(Evt…)` / `HTMX.OnGlobal(Evt…)`
@@ -462,6 +478,68 @@ swap.
   `hx-delete`, `hx-query` still work and behave the same.
 - Target/swap/select semantics are unchanged from classic htmx
   (`hx-target`, `hx-swap`, `hx-select`, OOB swaps).
+
+### hx-partial: one response, several targets
+
+`<hx-partial>` is **response markup, not a page attribute**: the handler
+returns it inside the body it already sends, and htmx treats each one as an
+extra swap. The rest of the response still goes to the request's main
+target, so one round-trip updates the main region plus every satellite the
+interaction touches. It is the multi-region counterpart of an OOB swap:
+there the element carrying the attribute is the payload, here the template's
+content is, and `hx-target` names where it lands.
+
+```templ
+// src/components/cartAdd.templ: POST /components/cartAdd
+// The form swaps #cart-lines (beforeend); the partials carry total and toast.
+templ CartAdd(props CartAddProps) {
+    <tr id={ "line-" + props.SKU }>
+        <td>{ props.Name }</td>
+        <td>{ props.Price }</td>
+    </tr>
+    <hx-partial hx-target="#cart-total">{ props.Total }</hx-partial>
+    <hx-partial hx-target="#toast" hx-swap="beforeend">
+        <p role="status">Added { props.Name }</p>
+    </hx-partial>
+}
+```
+
+- Every partial is removed from the fragment before the main swap: the
+  main target receives what is left, and each partial swaps on its own
+  target, in the same round.
+- Each partial carries its own `hx-target` and `hx-swap` (the configured
+  default when omitted); a partial with neither an `hx-target` nor an `id`
+  is dropped. Targets accept the extended selectors, resolved from the
+  element that made the request: `#id` as usual, `closest`/`find`/`next`
+  to stay relative to it.
+- A response made only of partials skips the main swap: the main target
+  keeps its content. That is how a toast or a badge arrives without
+  touching the page.
+- `ignoreTitle` on the partial's `hx-swap` keeps the current
+  `document.title` even when the response carries one; a response that
+  swaps with `none` never applies the title.
+
+**Use it when one action updates a region and its satellites**: a form
+saves and the same component refreshes its total, count and toast; a row
+delete re-renders the list and the badge. The satellites belong to the
+interaction that rendered the main fragment, so rendering them in the same
+response keeps them consistent.
+
+**Do not use it**:
+
+- for a single region: a plain `hx-swap` already does that, and the partial
+  adds a hop without changing the result;
+- to reach a region owned by ANOTHER component: let that component make its
+  own request, or reach it through a topic (`hx-trigger="topic:<name>"`),
+  instead of coupling its DOM to this handler;
+- as page markup: outside a response, `<hx-partial>` is an unknown element
+  that renders and never swaps.
+
+```html
+<!-- Don't: dead markup in a page. A partial only means something in a
+     response body, where htmx turns it into a swap. -->
+<hx-partial hx-target="#cart-total">$42.00</hx-partial>
+```
 
 ### htmx-config meta (HCON)
 
@@ -1334,6 +1412,7 @@ database relief, or SEO. The detail lives in the sections above.
 | JS listener never fires | Bound to a 2.x event name | Migrate to the 4.0 namespaced name |
 | `hx-method="query"` request fails | Route accepts only GET | Accept the `QUERY` method, or use `hx-method="get"` |
 | `hx-status:2xx` ignored on a 200 | Pattern misspelled, or the element's own `hx-swap` set on a pre-v4.0.1 core | Check the attribute name; update the core |
+| `<hx-partial>` does nothing | It was written on the PAGE: partials are only read from a response | Return it from the handler, each partial with its own `hx-target` |
 | Extension "not registered" console error | Name missing from the `htmx-config` `extensions` allowlist | Add it to the comma-separated list |
 | htmx-config changes have no effect mid-page | Meta is read once, at boot | Full-page reload; keep config in the layout head |
 | WASM component never mounts | Stateful component returned as plain templ instead of `StatefulComponentOf` | Wrap with `StatefulComponentOf(&Config)` |

@@ -1,6 +1,6 @@
 ---
 name: gothic-config-deploy
-description: "Gothic project operation: the gothic.config.go schema (Runtime cache/static modes, CacheConfig), main.go wiring, the static-literal parse contract, GOTHIC_MODE=dev, the ENV/secret builders (gothic.Env/SSMParam/SecretsManager), the BeforeDeploy/AfterDeploy hooks, and gothic deploy --action deploy|delete --stage <stage> (AWS: OpenTofu Lambda + Function URL + CloudFront + S3, custom domains, CDN Allow rules, infra/, stages; GCP: Cloud Run with two serving profiles, basic and CDN with load balancer, DNSZone, raw-literal ENV only; Binary: the self-hosted server build). Use when configuring the project, sourcing ENV values, wiring hooks, choosing a deploy target, or running `gothic deploy`."
+description: "Gothic project operation: the gothic.config.go schema (Runtime cache/static modes, CacheConfig), main.go wiring, the static-literal parse contract, GOTHIC_MODE=dev, the ENV/secret builders (gothic.Env/SSMParam/SecretsManager; Secrets Manager maps to AWS Secrets Manager or GCP Secret Manager), the BeforeDeploy/AfterDeploy hooks, and gothic deploy --action deploy|delete --stage <stage> (AWS: OpenTofu Lambda + Function URL + CloudFront + S3, custom domains, CDN Allow rules, infra/, stages; GCP: Cloud Run with two serving profiles, basic and CDN with load balancer, DNSZone, ENV literals or Secret Manager names, the deploy holding until the site answers HTTPS, stamped redeploys visible on a plain reload; Binary: the self-hosted server build). Use when configuring the project, sourcing ENV values, wiring hooks, choosing a deploy target, or running `gothic deploy`."
 applies_to: "core@>=1.0.0,<2.0.0 middlewares@>=1.3.0"
 ---
 
@@ -76,7 +76,7 @@ Top-level knobs beyond `Runtime`/`Deploy` (all optional):
 | Field | Default | Purpose |
 |---|---|---|
 | `OptimizeImages.LowResolutionRate` | `20` | blurred-placeholder width as a percentage of the original |
-| `OptimizeImages.Quality` | `80` | encode quality (1 to 100) for the lossy WebP originals |
+| `OptimizeImages.Quality` | `80` | encode quality (1 to 100) for lossy originals (JPEG, WebP; PNG stays lossless) |
 | `WasmTinyGoVersion` | managed | pin the TinyGo toolchain; a `-gothic.<n>` version routes to the fork build |
 | `WasmBinary` / `TailwindBinary` | managed | override the downloaded toolchain binaries (CI machines) |
 | `TofuBinaryPath` / `DockerfilePath` | managed | override the OpenTofu binary path / supply a custom Dockerfile for the image build |
@@ -190,10 +190,11 @@ never committed:
 | Builder | Resolves to |
 |---|---|
 | `gothic.Env("literal")` | a literal string |
-| `gothic.SSMParam("/path")` | an SSM Parameter Store value |
-| `gothic.SSMParam("/path").Get("field")` | one field of a JSON-valued SSM parameter |
-| `gothic.SecretsManager("/path")` | a Secrets Manager secret (whole string) |
-| `gothic.SecretsManager("/path").Get("field")` | one field of a JSON secret |
+| `gothic.SSMParam("/path")` | an AWS SSM Parameter Store value (AWS only) |
+| `gothic.SSMParam("/path").Get("field")` | one field of a JSON-valued SSM parameter (AWS only) |
+| `gothic.SecretsManager("/path")` | AWS: a Secrets Manager secret (whole string) |
+| `gothic.SecretsManager("/path").Get("field")` | one field of a JSON secret (AWS only) |
+| `gothic.SecretsManager("name")` | GCP: a Secret Manager secret ID in the deploy project; Cloud Run injects the latest version at runtime |
 
 ```go
 // inside a stage (full context in the Deploy blocks below)
@@ -206,9 +207,12 @@ ENV: map[string]gothic.EnvValue{
 ```
 
 These are the only builder forms the parser accepts: anything else is a
-hard parse error (see the parse contract above). The three non-literal
-sources are cloud-side: a GCP stage resolves `gothic.Env("literal")` only
-(see Deploy → GCP); the Binary target declares no stages at all.
+hard parse error (see the parse contract above). The non-literal sources are
+cloud-side: a GCP stage resolves `gothic.Env("literal")` and
+`gothic.SecretsManager("secret-name")` (GCP Secret Manager, name only,
+latest version), while `gothic.SSMParam` and `.Get` are AWS-only and fail
+loudly on GCP (see Deploy → GCP); the Binary target declares no stages at
+all.
 
 ## Lifecycle hooks
 
@@ -419,13 +423,13 @@ Two serving profiles exist under `Deploy.Providers.GCP.Serving`:
   `Runtime.CacheConfig.MaxEntries`).
 - **CDN profile:** a private **GCS** bucket (STANDARD) holds the assets;
   the app streams them on `/public/*` (content-negotiated br/gzip,
-  immutable caching for images/media, `max-age=86400 +
-  stale-while-revalidate` for the rest, ETag/Last-Modified passthrough,
-  path traversal refused). The app's service account has objectViewer ONLY
-  on its own bucket (a metadata-server token; no key file is ever born),
-  and ONLY the load balancer's service agent may invoke the service: the
-  run.app URL serves no anonymous traffic, everything arrives through the
-  edge.
+  immutable caching for every asset under its stamped URL,
+  ETag/Last-Modified passthrough, path traversal refused). The app's
+  service account has objectViewer ONLY on its own bucket (a
+  metadata-server token; no key file is ever born). The service keeps the
+  allUsers invoker (serverless NEG requests carry no caller identity)
+  while its ingress annotation refuses everything but the load balancer
+  path: the run.app URL answers 404, everything arrives through the edge.
 - The runtime learns its provider from an injected `GOTHIC_PROVIDER=GCP`
   container env var (the same marker AWS sets to `AWS`).
 - Auth is **ADC + the gcloud CLI** (no AWS-style profile): the user needs
@@ -451,7 +455,8 @@ Deploy: &gothic.DeployConfig{
                 "dev": {
                     CustomDomain: gothic.Env("app.example.com"), // required on EVERY stage with the CDN profile
                     ENV: map[string]gothic.EnvValue{
-                        "TABLE_NAME": gothic.Env("my-app-dev-items"), // raw literals ONLY
+                        "TABLE_NAME": gothic.Env("my-app-dev-items"), // raw literal
+                        "API_KEY":    gothic.SecretsManager("my-app-dev-api-key"), // GCP Secret Manager: name only
                     },
                 },
             },
@@ -467,38 +472,86 @@ memory tiers, so raise both together. `GCPProvider` also carries a `CDN`
 field (its zero value mirrors the AWS default: all query params, no
 cookies, no headers).
 
-#### ENV on GCP: raw literals only
+#### ENV on GCP: literals and Secret Manager
 
-A GCP stage resolves `gothic.Env("literal")` values only: GCP data-source
-resolution (Secret Manager backed ENV and domains) is not wired, and
-silently producing an AWS data-source reference in a google-only stack
-would break at plan time, so `gothic.SSMParam`/`gothic.SecretsManager`
-**fail loudly at deploy time** instead:
+A GCP stage accepts two ENV sources. `gothic.Env("literal")` bakes a plain
+string into the container environment. `gothic.SecretsManager("secret-name")`
+names a GCP Secret Manager secret in the deploy project: Cloud Run reads the
+latest version at runtime through a secret reference, so the secret value
+never enters `gothic.config.go` or the OpenTofu state. Pass the bare secret
+name (letters, digits, hyphens and underscores; no project path and no
+version), and create the secret in Secret Manager before deploying.
 
-```text
-ENV "API_KEY" uses a source GCP cannot resolve (only gothic.Env raw values are supported on GCP yet)
-```
+The deploy grants `roles/secretmanager.secretAccessor` on each referenced
+secret to the Cloud Run runtime identity: the project's default compute
+service account on the basic profile, and the least-privilege app service
+account the CDN profile creates. A future custom runtime service account
+needs the matching grant added by the deploy path that sets it.
 
-The same restriction applies to `CustomDomain`
-(`CustomDomain "custom_domain" uses a source GCP cannot resolve …`).
+`gothic.SSMParam` is AWS-only and **fails loudly** on GCP. `.Get("field")` is
+also rejected: Cloud Run injects the whole secret value, so the app decodes
+the field itself. A `CustomDomain` still requires a raw
+`gothic.Env("domain")` value: the Cloud Run domain mapping has no secret
+reference.
 
 #### Custom domain + DNS on GCP
 
 - **Basic profile:** `CustomDomain` → a **Cloud Run domain mapping** serves
   it with a Google-managed TLS certificate, provisioned automatically once
-  the domain is verified; the deploy prints the DNS record to create.
+  the domain's DNS resolves (the deploy holds until the mapping serves,
+  see "What the deploy waits on"). ⚠ Cloud Run domain mappings are a
+  PREVIEW API and not accepted in every region: the deploy fails with
+  "Creating domain mappings is not allowed" (HTTP 501) where Google
+  refuses them. The accepted regions include us-central1, us-east1,
+  us-east4, us-west1, europe-north1, europe-west1, europe-west4,
+  asia-east1, asia-northeast1 and asia-southeast1 (southamerica-east1
+  refuses). Deploy a Basic stage with a domain to one of those, or serve
+  it at the run.app URL.
 - **CDN profile:** no domain mapping exists; the Google-managed
   certificate is issued for the stage domain and DNS points at the load
   balancer's reserved IP (the stack prints `lb_ip` as an output).
 - **`DNSZone`** names a PRE-EXISTING Cloud DNS managed zone in the project
   (e.g. `"example-com"`): when it is set and the stage declares a
   `CustomDomain`, the deploy writes the serving record itself (an A record
-  at the LB IP on the CDN profile; on basic, the apex A/AAAA records or the
-  `ghs.googlehosted.com.` CNAME, chosen against the zone's real dns_name)
-  and `--action delete` destroys it again. The zone is the user's: the
-  stack never creates a zone and never touches nameservers. Leave
-  `DNSZone` empty when DNS lives outside Cloud DNS: the stack then writes
-  no records at all and the stage outputs tell what to point where.
+  at the LB IP on the CDN profile; on basic, the mapping's own A/AAAA apex
+  records or its CNAME target, read straight from the mapping's status -
+  Google dictates the set, nothing is hardcoded) and `--action delete`
+  destroys it again. The zone is the user's: the stack never creates a
+  zone and never touches nameservers. Leave `DNSZone` empty when DNS
+  lives outside Cloud DNS: the stack then writes no records at all and the
+  stage outputs tell what to point where.
+- Changing `CustomDomain` on an existing stack is a redeploy: the
+  certificate is re-issued under a domain-keyed name and created BEFORE
+  the old one is destroyed (the proxy updates first), the zone records
+  swap, and the edge keeps the same reserved IP. Expect a new certificate
+  issuance wait of minutes.
+
+#### What the deploy waits on (GCP)
+
+`gothic deploy` finishes only when the stage's site URL actually answers
+over HTTPS: the CLI polls until a probe through the edge completes (the
+CDN profile dials the load balancer's reserved IP with the stage domain
+as SNI and reads the certificate status; Basic with a domain dials the
+mapping's edge). Google provisions the serving certificates
+asynchronously, so the deploy holds with a progress line every 30 s
+(certificate status included) until issuance lands - about 2 minutes for
+a fresh apex on the CDN profile, longer for domain mappings (a
+basic-profile subdomain took ~17 minutes). The wait is unbounded on
+purpose: "Deploy complete" means the site is live, the same promise the
+AWS path makes through its tofu graph. Ctrl+C is the way out, and the
+resources are all created either way.
+
+#### Redeploys are visible on a plain reload (GCP)
+
+Every GCP deploy stamps its `/public/*` asset URLs with the build version
+(`GOTHIC_ASSETS_VERSION`): the stylesheet link and the per-page WASM
+fetch carry `?v=<build>`. A redeploy that changes CSS or WASM changes the
+URL, so the browser fetches fresh content - no hard reload, no cache
+surgery. Pages themselves are served with a browser-revalidating
+`Cache-Control` (`max-age=0, must-revalidate`, `s-maxage` keeps the edge
+caching), and stamped assets cache immutably for as long as their URL
+exists. Targets that never inject the stamp (AWS, Binary, dev) keep
+their plain URLs and legacy headers.
 - Cloud Armor security policies attach via user `infra/` files (no
   `WafArn` equivalent).
 
@@ -523,7 +576,7 @@ url map, the managed certificate, the HTTPS proxy, the reserved IP, and
 the forwarding rule on 443. The stack re-exports its key attributes under
 stable `gothic_*` locals for user `infra/` files: `gothic_service_name`,
 `gothic_service_url`, and, on the CDN profile, `gothic_bucket_name`; the
-CDN outputs add `lb_ip` and `cdn_url_map_name`.
+CDN outputs add `lb_ip`, `cdn_url_map_name` and `ssl_certificate_name`.
 
 #### Naming and state (GCP)
 
@@ -574,7 +627,8 @@ you run it under your own supervisor of choice.
 - Pick `CDN`/`DISK`/`EMBEDDED` static serving: `EMBEDDED` for a single
   self-hosted binary.
 - Source ENV values from env/SSM/Secrets Manager, including JSON-keyed
-  secret fields via `.Get` (AWS stages; GCP/Binary take raw literals).
+  secret fields via `.Get` (AWS), or from GCP Secret Manager by name on GCP
+  (latest version, no `.Get`); the Binary target takes literals only.
 - Declare `BeforeDeploy`/`AfterDeploy` hooks (exact signatures above) to
   validate or consume stack outputs.
 - Suggest the Gothic VS Code extension (`gothicframework-vscode`): templ
@@ -589,7 +643,8 @@ you run it under your own supervisor of choice.
   (`gothic.GCPCloudRunBasic`, `gothic.GCPCDNWithLoadBalancer`), the
   `ServerMemory`/`ServerCPUs`/`ServerTimeout` limits, `DNSZone` for
   record-writing into a pre-existing Cloud DNS zone, per-stage
-  `CustomDomain` + raw ENV, and the `infra/` locals contract.
+  `CustomDomain` (raw) + ENV (literals or Secret Manager names), and the
+  `infra/` locals contract.
 - Deploy the Binary target to build the self-hosted server binary and get
   the hosting instructions the config implies.
 - Add cloud resources via `infra/` and grant the app's execution identity
@@ -631,9 +686,10 @@ you run it under your own supervisor of choice.
 - Cache on the GCP basic profile with anything but `gothic.IN_MEMORY`, or
   on the GCP CDN profile with anything but
   `gothic.CACHE_CONTROL_HEADERS`: config-load errors naming the rule.
-- Source GCP stage values (ENV or `CustomDomain`) from SSM/Secrets
-  Manager: the GCP deploy fails loudly; only raw `gothic.Env` literals
-  resolve.
+- Source a GCP `CustomDomain` from SSM/Secrets Manager: the domain mapping
+  takes a raw `gothic.Env` value and the deploy fails loudly otherwise.
+- Use `gothic.SSMParam` on GCP, or `.Get(...)` on a GCP Secret Manager
+  entry: SSM is AWS-only, and Cloud Run injects the whole secret value.
 - Expect the Binary target to provision anything on your server (no Docker
   install, no service unit, no reverse proxy): it builds the deliverable
   and prints instructions; running it is yours.
@@ -671,7 +727,14 @@ you run it under your own supervisor of choice.
 | Config load error: `Serving gothic.GCPCDNWithLoadBalancer requires CustomDomain on every stage: stage "X" declares none` | A stage without a domain on the CDN profile | Add `CustomDomain` to every stage (or switch to the basic profile) |
 | Config load error: `ServeStaticFiles gothic.CDN is not deliverable on the Binary target` | CDN statics on self-hosting | `gothic.EMBEDDED` (one file) or `gothic.DISK` (binary + `./public`) |
 | Config load error: `gothic.REDIS on the Binary target needs a home` | REDIS without a URL on self-hosting | Set `CacheConfig.RedisURL` to the Redis of your own server |
-| Deploy-time error `ENV "K" uses a source GCP cannot resolve (only gothic.Env raw values are supported on GCP yet)` | `SSMParam`/`SecretsManager` in a GCP stage (ENV or `CustomDomain`) | `gothic.Env("literal")` only on GCP |
+| Deploy-time error `ENV "K" uses gothic.SSMParam, which is AWS-only ...` | `gothic.SSMParam` in a GCP stage | Use `gothic.Env("literal")` or `gothic.SecretsManager("secret-name")` (GCP Secret Manager) on GCP |
+| Deploy-time error `... gothic.SecretsManager on GCP takes the secret NAME only ...` | An AWS path/ARN or a version passed to `gothic.SecretsManager` on GCP | Pass the bare secret ID in the deploy project; the latest version is used |
+| Deploy-time error `... .Get(...) cannot be used on GCP ...` | A JSON-key selector on a GCP secret | Inject the whole secret and decode the field in the app |
+| Deploy-time error `CustomDomain ... cannot resolve ...` | A non-raw `CustomDomain` on GCP | Set the domain with a raw `gothic.Env("domain")`; the domain mapping takes no secret reference |
+| Deploy holds after apply with `still waiting (certificate status: PROVISIONING)` | Google is issuing the stage certificate asynchronously; the deploy finishes only when the site answers | Wait (progress every 30 s) or Ctrl+C; the resources are all created and the site opens when issuance lands |
+| Deploy fails with `Creating domain mappings is not allowed` (HTTP 501) | A Basic stage with `CustomDomain` in a region Google refuses mappings in | Deploy to an accepted region (us-central1, us-east1, europe-west1, ...), or drop the domain (run.app) |
+| A domain swap (CustomDomain change) seems to recreate the certificate | The certificate is re-issued under a domain-keyed name, created before the old one dies | Just redeploy; the proxy updates first and the edge keeps the reserved IP |
+| The site URL has `?v=<numbers>` on GCP | The build stamp: a redeploy that changes CSS/WASM changes the URL so the browser fetches fresh content | Expected; do not strip it (it is how redeploys show on a plain reload) |
 | A GCP delete leaves the state bucket and GAR repo behind | GCP remote-state cleanup is not wired into delete (per-project state bucket, per-stage GAR repo) | Remove by hand: `gcloud storage rm -r gs://<bucket>` + `gcloud artifacts repositories delete <repo> --location=<region>` |
 | GCP CDN bill higher than expected | The forwarding rule bills ~US$ 18.25/month while standing, plus ~US$ 0.008/GiB cache fill | It is the CDN profile's fixed cost; the deploy prints it. Test, then `--action delete` |
 | Dev-only behaviors in prod (cache flush, `no-store`, disk serving) | `GOTHIC_MODE=dev` set in the environment | Dev-only: unset it; `hot-reload` sets it for you |
