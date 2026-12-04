@@ -13,10 +13,10 @@ import (
 	"strings"
 	"time"
 
-	gothic_cli "github.com/gothicframework/cli/v4/internal/cli"
-	gothic_config "github.com/gothicframework/core/config"
 	"github.com/gothicframework/cli/v4/internal/astconfig"
+	gothic_cli "github.com/gothicframework/cli/v4/internal/cli"
 	"github.com/gothicframework/cli/v4/internal/deploy"
+	gothic_config "github.com/gothicframework/core/config"
 
 	"github.com/spf13/cobra"
 )
@@ -247,8 +247,8 @@ func (command *DeployCommand) Deploy(stage string, action string) error {
 		if err := engine.Destroy(ctx); err != nil {
 			return err
 		}
-		promptDeleteRemoteState(ctx, command.cli, config, stage, suffix)
-		printDeleteSummary(stage)
+		promptDeleteRemoteState(ctx, command.cli, config, stage, suffix, engine)
+		printDeleteSummary(stage, deleteProviderLabel(config.Deploy.Target))
 	}
 	return nil
 }
@@ -372,11 +372,19 @@ func runHook(projectRoot, hookName string, gctx *gothic_config.GothicContext) (*
 }
 
 // promptDeleteRemoteState asks the user whether to delete the OpenTofu remote
-// state backend (the S3 state bucket + DynamoDB lock table). Because the state
-// backend is shared across deploys, it is preserved by default; deletion only
-// happens on an explicit "y".
-func promptDeleteRemoteState(ctx context.Context, cli *gothic_cli.GothicCli, config gothic_cli.Config, stage, suffix string) {
+// state backend. Because the state backend is shared across deploys, it is
+// preserved by default; deletion only happens on an explicit "y". The backend
+// is cloud-specific: AWS keeps the S3 state bucket plus a DynamoDB lock table,
+// while GCP keeps a GCS bucket (whose backend locks objects itself, so there is
+// no lock table to name or delete).
+func promptDeleteRemoteState(ctx context.Context, cli *gothic_cli.GothicCli, config gothic_cli.Config, stage, suffix string, engine gothic_cli.DeploymentEngine) {
 	stateBucket := config.ProjectName + "-state-" + suffix
+
+	if config.Deploy.Target == gothic_cli.GCP {
+		promptDeleteGCPRemoteState(ctx, config, stage, stateBucket, engine)
+		return
+	}
+
 	lockTable := config.ProjectName + "-lock-" + suffix
 
 	// The state bucket + lock table are shared across ALL stages of this project
@@ -409,6 +417,57 @@ func promptDeleteRemoteState(ctx context.Context, cli *gothic_cli.GothicCli, con
 		return
 	}
 	fmt.Println("Remote state deleted.")
+}
+
+// promptDeleteGCPRemoteState offers the GCP teardown leftovers for deletion: the
+// GCS state bucket and the stage's GAR repository (where the pushed image lives).
+// Like the AWS path, it refuses when another stage still keeps state in the
+// shared bucket, and preserves everything unless the user answers "y".
+func promptDeleteGCPRemoteState(ctx context.Context, config gothic_cli.Config, stage, stateBucket string, engine gothic_cli.DeploymentEngine) {
+	others, err := gcpStateCheck(ctx, config.Deploy.Providers.GCP.Project, stateBucket, config.ProjectName, stage)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Remote state preserved — could not verify other stages: %v\n", err)
+		return
+	}
+	if len(others) > 0 {
+		fmt.Println(paint(clrYellow, fmt.Sprintf("Remote state preserved — the state bucket is shared and still in use by stage(s): %s.", strings.Join(others, ", "))))
+		return
+	}
+
+	fmt.Printf("Delete remote state (bucket %q) and the stage's GAR repository? This cannot be undone. [y/N] ", stateBucket)
+	reader := bufio.NewReader(os.Stdin)
+	line, _ := reader.ReadString('\n')
+	answer := strings.ToLower(strings.TrimSpace(line))
+
+	if !strings.HasPrefix(answer, "y") {
+		fmt.Println("Skipped — remote state preserved.")
+		return
+	}
+
+	gcpEngine, ok := engine.(*tofu.GcpEngine)
+	if !ok {
+		fmt.Fprintln(os.Stderr, "error deleting remote state: the GCP engine is unavailable")
+		return
+	}
+	if err := gcpEngine.DeleteRemoteState(ctx, config.Deploy.Providers.GCP.Region, stateBucket); err != nil {
+		fmt.Fprintf(os.Stderr, "error deleting remote state: %v\n", err)
+		return
+	}
+	fmt.Println("Remote state deleted.")
+}
+
+// gcpStateCheck lists the other stages sharing the GCS state bucket. A variable
+// so command tests can stub the gcloud call and stay hermetic.
+var gcpStateCheck = tofu.OtherStageStatesGCP
+
+// deleteProviderLabel names the cloud whose resources the teardown cleaned, so
+// the summary line never claims the wrong provider. Binary never reaches the
+// cloud deploy path; AWS is the zero-value default.
+func deleteProviderLabel(target gothic_cli.Provider) string {
+	if target == gothic_cli.GCP {
+		return "GCP"
+	}
+	return "AWS"
 }
 
 func (command *DeployCommand) isValidAction(c string) bool {

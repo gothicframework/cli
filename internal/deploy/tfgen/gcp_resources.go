@@ -2,7 +2,9 @@ package tfgen
 
 import (
 	"fmt"
+	"hash/crc32"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,7 +29,10 @@ import (
 //     refuses everything).
 //
 // Everything the config object carries for GCP is materialized here:
-//   - params.EnvVars  → the container's environment (on top of GOTHIC_PROVIDER)
+//   - params.EnvVars  → the container's environment (raw literals through
+//     local.env_vars, Secret Manager names as Cloud Run secret references,
+//     on top of GOTHIC_PROVIDER), plus the runtime identity's
+//     secretAccessor grants for those secrets
 //   - params.Serving → which profile's edge exists
 //   - params.CustomDomain → basic: domain mapping; CDN: managed cert domain
 //   - params.GcpDNSZone → the stage domain's DNS record set written into the
@@ -43,13 +48,28 @@ import (
 //
 // Memory, timeout, and concurrency use Cloud Run's service defaults; the
 // container maps HTTP port 8080 (the Cloud Run $PORT contract).
-func GcpResources(params TfGenParams) map[string]interface{} {
+func GcpResources(params TfGenParams) (map[string]interface{}, error) {
+	env, secrets, err := gcpEnvList(params)
+	if err != nil {
+		return nil, err
+	}
+	// The secret reference is project-qualified, so a stage that sources an ENV
+	// from Secret Manager needs the project ID even if the provider could
+	// otherwise fall back to gcloud's active project.
+	if len(secrets) > 0 && params.GcpProject == "" {
+		return nil, fmt.Errorf("GCP Secret Manager ENV entries need Deploy.Providers.GCP.Project: the stack builds projects/<project>/secrets/<name>")
+	}
 	service := map[string]interface{}{
 		"name":     "${var.service_name}",
 		"location": "${var.region}",
 		"template": map[string]interface{}{
-			"spec": gcpServiceSpec(params),
+			"spec": gcpServiceSpec(params, env),
 		},
+	}
+	if len(secrets) > 0 {
+		// A revision reads its secret refs as soon as its instances boot, so
+		// the IAM grants must exist first: order the service after them.
+		service["depends_on"] = gcpSecretIAMRefs(secrets)
 	}
 	if params.Serving == config.GCPCDNWithLoadBalancer {
 		// Only the load balancer may reach the service: the ingress setting
@@ -70,10 +90,13 @@ func GcpResources(params TfGenParams) map[string]interface{} {
 			"main": service,
 		},
 	}
+	// Secret-level grants for the profile's runtime identity. No-op without
+	// Secret Manager ENV entries.
+	addGcpSecretIAM(resources, params, secrets)
 	if params.Serving == config.GCPCDNWithLoadBalancer {
 		addGcpCdnStack(resources, params)
 		addGcpDNSRecordSets(resources, params)
-		return resources
+		return resources, nil
 	}
 
 	// Basic profile: the service faces the internet directly (no load
@@ -119,7 +142,7 @@ func GcpResources(params TfGenParams) map[string]interface{} {
 	// stage outputs carry the records to create by hand).
 	addGcpDNSRecordSets(resources, params)
 
-	return resources
+	return resources, nil
 }
 
 // Cloud Run platform minima the deploy writes explicitly, so the stack never
@@ -153,7 +176,7 @@ func gcpServerLimits(params TfGenParams) (memoryMiB, cpus, timeoutSec int) {
 // On the CDN profile the container runs as the app service account, so the
 // metadata-server token it obtains carries exactly the bucket-reader grant of
 // that account (least privilege, no key file ever born).
-func gcpServiceSpec(params TfGenParams) map[string]interface{} {
+func gcpServiceSpec(params TfGenParams, env []interface{}) map[string]interface{} {
 	memoryMiB, cpus, timeoutSec := gcpServerLimits(params)
 	spec := map[string]interface{}{
 		"container_concurrency": 100,
@@ -172,7 +195,7 @@ func gcpServiceSpec(params TfGenParams) map[string]interface{} {
 						"cpu":    strconv.Itoa(cpus),
 					},
 				},
-				"env": gcpEnvList(params),
+				"env": env,
 			},
 		},
 	}
@@ -273,9 +296,9 @@ func addGcpCdnStack(resources map[string]interface{}, params TfGenParams) {
 	// is present, and signed URLs are not in use here.
 	resources["google_compute_backend_service"] = map[string]interface{}{
 		"main": map[string]interface{}{
-			"name":       "${var.service_name}-backend",
-			"protocol":   "HTTPS",
-			"enable_cdn": true,
+			"name":                  "${var.service_name}-backend",
+			"protocol":              "HTTPS",
+			"enable_cdn":            true,
 			"load_balancing_scheme": "EXTERNAL_MANAGED",
 			"cdn_policy": map[string]interface{}{
 				"cache_mode":                   "USE_ORIGIN_HEADERS",
@@ -327,12 +350,12 @@ func addGcpCdnStack(resources map[string]interface{}, params TfGenParams) {
 	}
 	resources["google_compute_global_forwarding_rule"] = map[string]interface{}{
 		"main": map[string]interface{}{
-			"name":        "${var.service_name}-fr",
+			"name":                  "${var.service_name}-fr",
 			"load_balancing_scheme": "EXTERNAL_MANAGED",
-			"target":      "${google_compute_target_https_proxy.main.id}",
-			"ip_address":  "${google_compute_global_address.lb_ip.id}",
-			"ip_protocol": "TCP",
-			"port_range":  "443",
+			"target":                "${google_compute_target_https_proxy.main.id}",
+			"ip_address":            "${google_compute_global_address.lb_ip.id}",
+			"ip_protocol":           "TCP",
+			"port_range":            "443",
 		},
 	}
 }
@@ -407,20 +430,101 @@ func addGcpDNSRecordSets(resources map[string]interface{}, params TfGenParams) {
 	}
 }
 
-// gcpEnvList builds the container's env list: every config ENV entry resolved
-// through local.env_vars (raw values land here as plain strings; GCP rejects
-// SSM/Secrets Manager sources at resolution time), plus GOTHIC_PROVIDER
-// telling the runtime it's running on GCP. On the CDN profile the bucket name
-// rides as GOTHIC_ASSETS_BUCKET so the app streams /public/* from it. Every
-// GCP deploy stamps the build version so the layout and the page-wasm
-// bootstrap append it as ?v= to /public/* asset URLs.
-func gcpEnvList(params TfGenParams) []interface{} {
-	env := []interface{}{
-		map[string]interface{}{
-			"name":  "GOTHIC_PROVIDER",
-			"value": "GCP",
-		},
+// gcpSecretNamePattern matches a Secret Manager secret ID: letters, digits,
+// hyphens and underscores. The deploy always reads the latest version.
+var gcpSecretNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// gcpSecretEnv is one ENV entry that Cloud Run resolves from GCP Secret
+// Manager at runtime: Key is the container environment variable name, Name the
+// secret ID in the stack's project.
+type gcpSecretEnv struct {
+	Key  string
+	Name string
+}
+
+// gcpSecretName validates the GCP form of a gothic.SecretsManager value: the
+// bare secret ID in the stack's project, latest version. A path/ARN (the AWS
+// form), a version or a .Get selector cannot be expressed by a Cloud Run
+// secret reference, so they fail with an actionable message instead of
+// producing an invalid plan.
+func gcpSecretName(kind, key string, v config.EnvValue) (string, error) {
+	if v.JSONKey != "" {
+		return "", fmt.Errorf("%s %q: .Get(%q) cannot be used on GCP: Cloud Run injects the whole secret value into the environment variable, so decode the field in the app", kind, key, v.JSONKey)
 	}
+	if v.Value == "" || len(v.Value) > 255 || !gcpSecretNamePattern.MatchString(v.Value) {
+		return "", fmt.Errorf("%s %q: gothic.SecretsManager on GCP takes the secret NAME only (letters, digits, hyphens and underscores, latest version); got %q", kind, key, v.Value)
+	}
+	return v.Value, nil
+}
+
+// gcpSSMUnsupported is the fail-fast for the one builder GCP has no
+// equivalent for: SSM Parameter Store is AWS-only.
+func gcpSSMUnsupported(kind, key string) error {
+	return fmt.Errorf("%s %q uses gothic.SSMParam, which is AWS-only: on GCP use gothic.Env for a literal or gothic.SecretsManager(\"secret-name\") for GCP Secret Manager", kind, key)
+}
+
+// gcpEnvResolution is a stage ENV map split by how Cloud Run receives each
+// value: raw literals live in locals.env_vars, Secret Manager entries ride as
+// secret references and never enter the OpenTofu locals (or the state).
+type gcpEnvResolution struct {
+	locals  map[string]string
+	secrets []gcpSecretEnv
+}
+
+// resolveGcpEnv resolves every stage ENV entry, failing loudly for a source
+// GCP cannot express. Entries are visited in key order so the generated files
+// are deterministic.
+func resolveGcpEnv(env map[string]config.EnvValue) (gcpEnvResolution, error) {
+	res := gcpEnvResolution{locals: make(map[string]string, len(env))}
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		v := env[k]
+		switch v.Source {
+		case config.SecretsManagerEnv:
+			name, err := gcpSecretName("ENV", k, v)
+			if err != nil {
+				return res, err
+			}
+			res.secrets = append(res.secrets, gcpSecretEnv{Key: k, Name: name})
+		case config.SSMParamEnv:
+			return res, gcpSSMUnsupported("ENV", k)
+		default: // RawEnv: the literal lands in locals.env_vars
+			res.locals[k] = v.Value
+		}
+	}
+	return res, nil
+}
+
+// gcpEnvList builds the container's env list: every config ENV entry (raw
+// values as ${local.env_vars[...]} interpolations, Secret Manager entries as
+// Cloud Run secret references it resolves at runtime). The GOTHIC_PROVIDER
+// marker that tells the runtime it's running on GCP is part of EnvVars — the
+// engine injects it, so this function never adds a second copy. On the CDN
+// profile the bucket name rides as
+// GOTHIC_ASSETS_BUCKET so the app streams /public/* from it. Every GCP deploy
+// stamps the build version so the layout and the page-wasm bootstrap append it
+// as ?v= to /public/* asset URLs. The secret entries are returned too, so the
+// caller can grant the runtime identity access and order the service after
+// the grants.
+//
+// The stack emits the google_cloud_run_service resource (the Cloud Run v1
+// API), whose secret reference is value_from.secret_key_ref with `name` (the
+// secret ID, same project) and `key` (the version). The v2 resource calls the
+// same thing value_source.secret_key_ref with secret/version.
+func gcpEnvList(params TfGenParams) ([]interface{}, []gcpSecretEnv, error) {
+	res, err := resolveGcpEnv(params.EnvVars)
+	if err != nil {
+		return nil, nil, err
+	}
+	secretNames := make(map[string]string, len(res.secrets))
+	for _, s := range res.secrets {
+		secretNames[s.Key] = s.Name
+	}
+	env := []interface{}{}
 	if params.AssetsVersion != "" {
 		env = append(env, map[string]interface{}{
 			"name":  "GOTHIC_ASSETS_VERSION",
@@ -433,9 +537,21 @@ func gcpEnvList(params TfGenParams) []interface{} {
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
+		if name, ok := secretNames[k]; ok {
+			env = append(env, map[string]interface{}{
+				"name": k,
+				"value_from": map[string]interface{}{
+					"secret_key_ref": map[string]interface{}{
+						"name": name,
+						"key":  "latest",
+					},
+				},
+			})
+			continue
+		}
 		env = append(env, map[string]interface{}{
 			"name":  k,
-			"value": fmt.Sprintf(`local.env_vars["%s"]`, k),
+			"value": "${" + QuoteBracketKey(k) + "}",
 		})
 	}
 	if params.Serving == config.GCPCDNWithLoadBalancer {
@@ -444,7 +560,77 @@ func gcpEnvList(params TfGenParams) []interface{} {
 			"value": "${var.bucket_name}",
 		})
 	}
-	return env
+	return env, res.secrets, nil
+}
+
+// gcpSecretResourceKey derives the OpenTofu resource label for a secret grant
+// from the secret NAME, sanitized like every other generated tf identifier.
+// Keying by the secret (not the ENV entry) means two ENV variables that read
+// the same secret share one grant. The prefix keeps a name that starts with a
+// digit a legal label, and the content hash keeps two secret names that
+// sanitize to the same text (a-b and a_b) distinct.
+func gcpSecretResourceKey(secretName string) string {
+	safe := safeKeyPattern.ReplaceAllString(secretName, "_")
+	if len(safe) > 40 {
+		safe = safe[:40]
+	}
+	return fmt.Sprintf("secret_%s_%08x", safe, crc32.ChecksumIEEE([]byte(secretName)))
+}
+
+// gcpSecretIAMRefs lists the grant resources the Cloud Run service must wait
+// for before its first revision boots, one per distinct secret.
+func gcpSecretIAMRefs(secrets []gcpSecretEnv) []interface{} {
+	refs := make([]interface{}, 0, len(secrets))
+	seen := make(map[string]bool, len(secrets))
+	for _, s := range secrets {
+		key := gcpSecretResourceKey(s.Name)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		refs = append(refs, "google_secret_manager_secret_iam_member."+key)
+	}
+	return refs
+}
+
+// addGcpSecretIAM grants the Cloud Run runtime identity
+// roles/secretmanager.secretAccessor on every secret an ENV entry references.
+// The runtime identity is the profile's: the basic profile runs as the
+// project's default compute service account (its email is built from the
+// project NUMBER, read through the google_project data source), while the CDN
+// profile runs as the least-privilege app service account the stack creates.
+// The grant is secret-level, so it never widens access to other secrets. No
+// grant exists for a future custom runtime service account: changing the
+// service identity means adding the matching member here.
+func addGcpSecretIAM(resources map[string]interface{}, params TfGenParams, secrets []gcpSecretEnv) {
+	if len(secrets) == 0 {
+		return
+	}
+	member := "serviceAccount:${data.google_project.project.number}-compute@developer.gserviceaccount.com"
+	if params.Serving == config.GCPCDNWithLoadBalancer {
+		member = "serviceAccount:${google_service_account.app.email}"
+	}
+	members := make(map[string]interface{}, len(secrets))
+	for _, s := range secrets {
+		members[gcpSecretResourceKey(s.Name)] = map[string]interface{}{
+			"secret_id": "projects/" + params.GcpProject + "/secrets/" + s.Name,
+			"role":      "roles/secretmanager.secretAccessor",
+			"member":    member,
+		}
+	}
+	resources["google_secret_manager_secret_iam_member"] = members
+}
+
+// gcpHasSecretEnvs reports whether the stage references Secret Manager at all,
+// which is what decides the google_project data source (the basic profile
+// needs the project number for the default compute service account email).
+func gcpHasSecretEnvs(env map[string]config.EnvValue) bool {
+	for _, v := range env {
+		if v.Source == config.SecretsManagerEnv {
+			return true
+		}
+	}
+	return false
 }
 
 // GcpDataSources returns the data sources the stack needs. The managed-zone
@@ -452,7 +638,9 @@ func gcpEnvList(params TfGenParams) []interface{} {
 // zone's dns_name so the generated record sets can tell a zone apex from a
 // subdomain; it depends only on vars, so its values are known at plan time.
 // The CDN profile's record is always the LB IP's A record, so it never
-// consults the zone.
+// consults the zone. The google_project data source exists only when the
+// basic profile reads Secret Manager: its runtime identity is the default
+// compute service account, whose email is built from the project number.
 func GcpDataSources(params TfGenParams) map[string]interface{} {
 	data := map[string]interface{}{}
 	if params.GcpDNSZone != "" && params.CustomDomain != nil && params.Serving == config.GCPCloudRunBasic {
@@ -460,6 +648,17 @@ func GcpDataSources(params TfGenParams) map[string]interface{} {
 			"user_zone": map[string]interface{}{
 				"name":    "${var.gcp_dns_zone}",
 				"project": "${var.project}",
+			},
+		}
+	}
+	// The basic profile's runtime identity is the project's default compute
+	// service account; its email is built from the project NUMBER, which the
+	// google_project data source resolves. The CDN profile runs as the app
+	// service account instead, so it needs no project lookup.
+	if params.Serving == config.GCPCloudRunBasic && gcpHasSecretEnvs(params.EnvVars) {
+		data["google_project"] = map[string]interface{}{
+			"project": map[string]interface{}{
+				"project_id": "${var.project}",
 			},
 		}
 	}
@@ -473,7 +672,11 @@ func GcpDataSources(params TfGenParams) map[string]interface{} {
 // The GCP resource set is generated rather than embedded because the container
 // env list depends on the stage's config ENV entries.
 func WriteGcpResources(workDir string, params TfGenParams) error {
-	doc := map[string]any{"resource": GcpResources(params)}
+	resources, err := GcpResources(params)
+	if err != nil {
+		return err
+	}
+	doc := map[string]any{"resource": resources}
 	if data := GcpDataSources(params); data != nil {
 		doc["data"] = data
 	}
@@ -570,46 +773,41 @@ func WriteGcpCdnOutputs(workDir string, hasCdn bool) error {
 	})
 }
 
-// gcpResolve turns an EnvValue into the tf expression the GCP config uses.
-// Only raw literals are supported today: GCP data-source resolution (Secret
-// Manager backed ENV and domains) is not wired, and silently producing an AWS
-// data-source reference in a google-only stack would break at plan time — so an
-// SSM/Secrets Manager source fails loudly instead.
-func gcpResolve(kind, key string, v config.EnvValue) (string, error) {
+// GcpEnvLocals resolves the stage's ENV map into the locals.env_vars values.
+// Only raw literals land here: Secret Manager entries are emitted as Cloud Run
+// secret references by gcpEnvList, so the secret value never enters the
+// OpenTofu locals or the state. SSM is AWS-only and fails loudly.
+func GcpEnvLocals(env map[string]config.EnvValue) (map[string]string, error) {
+	res, err := resolveGcpEnv(env)
+	if err != nil {
+		return nil, err
+	}
+	return res.locals, nil
+}
+
+// GcpDomainLocal resolves the custom-domain EnvValue into local.custom_domain.
+// The Cloud Run domain mapping takes a raw domain only: it has no equivalent
+// of an environment variable's secret reference, so SSM and Secrets Manager
+// sources fail loudly instead of producing a plan the provider would reject.
+// An empty string keeps resources that reference the local resolvable when no
+// domain is declared.
+func GcpDomainLocal(v *config.EnvValue) (string, error) {
+	if v == nil {
+		return "", nil
+	}
 	switch v.Source {
-	case config.SSMParamEnv, config.SecretsManagerEnv:
-		return "", fmt.Errorf("%s %q uses a source GCP cannot resolve (only gothic.Env raw values are supported on GCP yet)", kind, key)
+	case config.SSMParamEnv:
+		return "", fmt.Errorf("CustomDomain %q uses gothic.SSMParam, which GCP cannot resolve: set the domain with a raw gothic.Env(\"domain\") value; the Cloud Run domain mapping takes no parameter or secret reference", "custom_domain")
+	case config.SecretsManagerEnv:
+		return "", fmt.Errorf("CustomDomain %q uses gothic.SecretsManager, which the Cloud Run domain mapping cannot resolve: set the domain with a raw gothic.Env(\"domain\") value", "custom_domain")
 	default: // RawEnv
 		return v.Value, nil
 	}
 }
 
-// GcpEnvLocals resolves the stage's ENV map into the locals.env_vars values,
-// failing loudly when a value uses a source GCP cannot resolve.
-func GcpEnvLocals(env map[string]config.EnvValue) (map[string]string, error) {
-	out := make(map[string]string, len(env))
-	for k, v := range env {
-		expr, err := gcpResolve("ENV", k, v)
-		if err != nil {
-			return nil, err
-		}
-		out[k] = expr
-	}
-	return out, nil
-}
-
-// GcpDomainLocal resolves the custom-domain EnvValue into local.custom_domain,
-// with the same raw-only restriction as the env entries. An empty string keeps
-// resources that reference the local resolvable when no domain is declared.
-func GcpDomainLocal(v *config.EnvValue) (string, error) {
-	if v == nil {
-		return "", nil
-	}
-	return gcpResolve("CustomDomain", "custom_domain", *v)
-}
-
-// QuoteBracketKey wraps a locals map key into the bracket interpolation
-// local.env_vars["K"] — safe for keys that are not valid TF identifiers.
+// QuoteBracketKey builds the HCL reference interior local.env_vars["K"] — safe
+// for keys that are not valid TF identifiers. The caller wraps it in ${...}
+// when the string must interpolate instead of staying literal.
 func QuoteBracketKey(key string) string {
 	return `local.env_vars["` + strings.ReplaceAll(key, `"`, `\"`) + `"]`
 }

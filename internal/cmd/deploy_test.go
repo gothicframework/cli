@@ -221,7 +221,7 @@ func TestPromptDeleteRemoteStateSkipsOnN(t *testing.T) {
 	cli := gothic_cli.NewCli()
 	cfg := newDeleteTestConfig()
 	out := withStdinCapture(t, "N\n", func() {
-		promptDeleteRemoteState(context.Background(), &cli, cfg, "dev", "sfx")
+		promptDeleteRemoteState(context.Background(), &cli, cfg, "dev", "sfx", nil)
 	})
 	if !strings.Contains(out, "Skipped") {
 		t.Errorf("expected skip message, got: %q", out)
@@ -235,7 +235,7 @@ func TestPromptDeleteRemoteStateSkipsOnEmpty(t *testing.T) {
 	cli := gothic_cli.NewCli()
 	cfg := newDeleteTestConfig()
 	out := withStdinCapture(t, "\n", func() {
-		promptDeleteRemoteState(context.Background(), &cli, cfg, "dev", "sfx")
+		promptDeleteRemoteState(context.Background(), &cli, cfg, "dev", "sfx", nil)
 	})
 	if !strings.Contains(out, "Skipped") {
 		t.Errorf("default (empty) answer should skip deletion, got: %q", out)
@@ -246,7 +246,7 @@ func TestPromptDeleteRemoteStatePromptMentionsResources(t *testing.T) {
 	cli := gothic_cli.NewCli()
 	cfg := newDeleteTestConfig()
 	out := withStdinCapture(t, "N\n", func() {
-		promptDeleteRemoteState(context.Background(), &cli, cfg, "dev", "sfx")
+		promptDeleteRemoteState(context.Background(), &cli, cfg, "dev", "sfx", nil)
 	})
 	// The prompt must name the exact state bucket + lock table so the user knows
 	// what is at risk before answering.
@@ -255,6 +255,41 @@ func TestPromptDeleteRemoteStatePromptMentionsResources(t *testing.T) {
 	}
 	if !strings.Contains(out, "demo-lock-sfx") {
 		t.Errorf("prompt should name the lock table, got: %q", out)
+	}
+}
+
+func newDeleteTestConfigGCP() gothic_cli.Config {
+	return gothic_cli.Config{
+		ProjectName: "demo",
+		GoModName:   "example.com/demo",
+		Deploy: &gothic_cli.DeployConfig{Target: gothic_cli.GCP, Providers: gothic_cli.Providers{GCP: gothic_cli.GCPProvider{
+			Project: "my-project-id",
+			Region:  "southamerica-east1",
+		}}},
+	}
+}
+
+// TestPromptDeleteRemoteStateGCPOmitsLockTable: the GCS backend has no DynamoDB
+// lock table, so the GCP prompt names the state bucket only (and the GAR repo it
+// also removes), never an AWS lock table.
+func TestPromptDeleteRemoteStateGCPOmitsLockTable(t *testing.T) {
+	orig := gcpStateCheck
+	gcpStateCheck = func(context.Context, string, string, string, string) ([]string, error) { return nil, nil }
+	t.Cleanup(func() { gcpStateCheck = orig })
+
+	cli := gothic_cli.NewCli()
+	cfg := newDeleteTestConfigGCP()
+	out := withStdinCapture(t, "N\n", func() {
+		promptDeleteRemoteState(context.Background(), &cli, cfg, "dev", "sfx", nil)
+	})
+	if !strings.Contains(out, "demo-state-sfx") {
+		t.Errorf("prompt should name the state bucket, got: %q", out)
+	}
+	if strings.Contains(out, "lock table") {
+		t.Errorf("GCP prompt must not mention a lock table, got: %q", out)
+	}
+	if !strings.Contains(out, "GAR repository") {
+		t.Errorf("GCP prompt should name the GAR repository it also removes, got: %q", out)
 	}
 }
 

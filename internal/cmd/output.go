@@ -101,13 +101,14 @@ func printDeploySummary(stage string, outputs map[string]string) {
 	fmt.Println()
 }
 
-// printDeleteSummary prints the result box after a successful teardown.
-func printDeleteSummary(stage string) {
+// printDeleteSummary prints the result box after a successful teardown. provider
+// is the cloud label ("AWS" or "GCP") the destroyed resources belonged to.
+func printDeleteSummary(stage, provider string) {
 	rule := strings.Repeat("━", 56)
 	fmt.Println()
 	fmt.Println(paint(clrPurple, rule))
 	fmt.Println("  " + paint(clrBold+clrGreen, "✓ Teardown complete") + paint(clrDim, "   ·   stage ") + paint(clrBold+clrCyan, stage))
-	fmt.Println("  " + paint(clrDim, "All AWS resources for this stage were destroyed."))
+	fmt.Println("  " + paint(clrDim, fmt.Sprintf("All %s resources for this stage were destroyed.", provider)))
 	fmt.Println(paint(clrPurple, rule))
 	fmt.Println()
 }

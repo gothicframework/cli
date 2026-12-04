@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -39,21 +40,21 @@ import (
 // Auth: ADC (application default credentials) + gcloud CLI. The user must have
 // gcloud installed and authenticated (gcloud auth application-default login).
 type GcpEngine struct {
-	config    *cli.Config
-	binary    BinaryManager
-	tfgen     *tfgen.Generator
-	docker    *docker.DockerEngine
-	workDir   string
-	tf        *tfexec.Terraform // set lazily in Deploy/Destroy
-	tfStdout  io.Writer         // colorizing wrapper for tofu's streamed stdout
+	config   *cli.Config
+	binary   BinaryManager
+	tfgen    *tfgen.Generator
+	docker   *docker.DockerEngine
+	workDir  string
+	tf       *tfexec.Terraform // set lazily in Deploy/Destroy
+	tfStdout io.Writer         // colorizing wrapper for tofu's streamed stdout
 
 	// computed in Prepare
-	stage      string
-	suffix     string
-	garRepo    string
+	stage       string
+	suffix      string
+	garRepo     string
 	garImageURI string
-	bucketName string
-	svcName    string
+	bucketName  string
+	svcName     string
 	stateBucket string
 }
 
@@ -70,10 +71,10 @@ func NewGcpEngine(c *cli.Config) (*GcpEngine, error) {
 		return nil, err
 	}
 	return &GcpEngine{
-		config:   c,
-		binary:   NewBinaryManager(c),
-		tfgen:    tfgen.NewGenerator(),
-		docker:   dockerEngine,
+		config: c,
+		binary: NewBinaryManager(c),
+		tfgen:  tfgen.NewGenerator(),
+		docker: dockerEngine,
 	}, nil
 }
 
@@ -115,10 +116,10 @@ func (e *GcpEngine) Prepare(ctx context.Context, stage string) error {
 		GcpServerTimeout: gcp.ServerTimeout,
 		GcpProject:       gcp.Project,
 		GcpDNSZone:       gcp.DNSZone,
-		ProjectName: c.ProjectName,
-		Stage:       e.stage,
-		Suffix:      e.suffix,
-		Region:      gcp.Region,
+		ProjectName:      c.ProjectName,
+		Stage:            e.stage,
+		Suffix:           e.suffix,
+		Region:           gcp.Region,
 		// GCP uses ADC + gcloud for auth — no AWS-style profile.
 		BucketName:  e.bucketName,
 		LambdaName:  e.svcName,
@@ -464,6 +465,7 @@ func probeGcpHTTPS(ctx context.Context, domain, lbAddr string) (bool, error) {
 	resp.Body.Close()
 	return true, nil
 }
+
 // initTofu resolves the tofu binary and constructs the terraform-exec runner
 // bound to the generated work dir, streaming output live to the terminal.
 func (e *GcpEngine) initTofu(ctx context.Context) error {
@@ -486,38 +488,85 @@ func (e *GcpEngine) initTofu(ctx context.Context) error {
 	return nil
 }
 
-// DeleteRemoteState empties and deletes the OpenTofu remote state bucket (GCS) and
-// the GAR repository when present.
-func (e *GcpEngine) DeleteRemoteState(ctx context.Context, region, stateBucket string) error {
-	gcp := e.config.Deploy.Providers.GCP
-	// Empty the GCS bucket
-	listCmd := exec.CommandContext(ctx, "gcloud", "storage", "ls", "--recursive",
-		"--project", gcp.Project, "gs://"+stateBucket)
+// OtherStageStatesGCP returns the stages — other than currentStage — that still
+// keep OpenTofu state in the shared GCS state bucket. The bucket is shared by
+// every stage of the project (named by suffix, not stage), so deleting it while
+// another stage's state lives there would orphan that stage's resources. A
+// missing bucket means there is no shared state at all: nil, nil (the caller
+// treats that as "no other stages", the same contract as OtherStageStates).
+func OtherStageStatesGCP(ctx context.Context, project, stateBucket, projectName, currentStage string) ([]string, error) {
+	prefix := "gs://" + stateBucket + "/gothic/" + projectName + "/"
+	listCmd := exec.CommandContext(ctx, "gcloud", "storage", "ls",
+		"--project", project, prefix)
 	out, err := listCmd.Output()
 	if err != nil {
-		// Bucket may not exist — nothing to delete
-		return nil
+		// A missing bucket/prefix has nothing to list. Verify the bucket itself
+		// exists before deciding: a real listing failure (auth, network) must not
+		// be mistaken for "no other stages".
+		describe := exec.CommandContext(ctx, "gcloud", "storage", "buckets", "describe",
+			"gs://"+stateBucket, "--project", project, "--format", "value(name)")
+		describe.Stderr = io.Discard
+		if describe.Run() != nil {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("listing state prefixes in gs://%s: %w", stateBucket, err)
 	}
-	// Delete each object
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	for _, line := range lines {
+	var others []string
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		delCmd := exec.CommandContext(ctx, "gcloud", "storage", "rm", "-q", line)
-		delCmd.Stderr = os.Stderr
-		delCmd.Run()
+		stage := strings.TrimSuffix(strings.TrimPrefix(line, prefix), "/")
+		if stage != "" && !strings.Contains(stage, "/") && stage != currentStage {
+			others = append(others, stage)
+		}
 	}
-	// Delete the bucket itself
-	bucketCmd := exec.CommandContext(ctx, "gcloud", "storage", "buckets", "delete",
-		"gs://"+stateBucket, "--project", gcp.Project, "--ignore-unhandled-objects")
-	bucketCmd.Stderr = os.Stderr
-	bucketCmd.Run()
-	// Delete GAR repo
+	sort.Strings(others)
+	return others, nil
+}
+
+// DeleteRemoteState deletes the OpenTofu remote state bucket (GCS, including
+// every object version) and the stage's GAR repository. Failures are returned,
+// never swallowed: the caller prints "remote state deleted" only after every
+// step succeeds. A state bucket or GAR repository that does not exist is not a
+// failure (there is nothing left to delete).
+func (e *GcpEngine) DeleteRemoteState(ctx context.Context, region, stateBucket string) error {
+	gcp := e.config.Deploy.Providers.GCP
+
+	rmCmd := exec.CommandContext(ctx, "gcloud", "storage", "rm", "--recursive",
+		"--quiet", "gs://"+stateBucket+"/")
+	rmCmd.Stderr = os.Stderr
+	if err := rmCmd.Run(); err != nil {
+		// Missing bucket: nothing to delete. Anything else is a real failure.
+		describe := exec.CommandContext(ctx, "gcloud", "storage", "buckets", "describe",
+			"gs://"+stateBucket, "--project", gcp.Project, "--format", "value(name)")
+		describe.Stderr = io.Discard
+		if describe.Run() != nil {
+			return e.deleteGARRepo(ctx, region)
+		}
+		return fmt.Errorf("deleting state bucket %q: %w", stateBucket, err)
+	}
+	return e.deleteGARRepo(ctx, region)
+}
+
+// deleteGARRepo removes the stage's Artifact Registry repository (and every
+// image in it). A missing repository is not an error: a previous teardown may
+// already have removed it.
+func (e *GcpEngine) deleteGARRepo(ctx context.Context, region string) error {
+	gcp := e.config.Deploy.Providers.GCP
+	describe := exec.CommandContext(ctx, "gcloud", "artifacts", "repositories", "describe",
+		e.garRepo, "--project", gcp.Project, "--location", region, "--format", "value(name)")
+	describe.Stderr = io.Discard
+	if describe.Run() != nil {
+		return nil
+	}
 	garCmd := exec.CommandContext(ctx, "gcloud", "artifacts", "repositories", "delete",
-		e.garRepo, "--project", gcp.Project, "--location", region, "--purge")
+		e.garRepo, "--project", gcp.Project, "--location", region, "--quiet")
 	garCmd.Stderr = os.Stderr
-	garCmd.Run()
+	if err := garCmd.Run(); err != nil {
+		return fmt.Errorf("deleting GAR repository %q: %w", e.garRepo, err)
+	}
 	return nil
 }
 
@@ -559,16 +608,16 @@ func EnsureDocker() error {
 func ValidateRegion(region string) error {
 	validRegions := map[string]bool{
 		// US regions
-		"us-central1":           true,
-		"us-east1":              true,
-		"us-east4":              true,
-		"us-east5":              true,
-		"us-south1":             true,
-		"us-west1":              true,
-		"us-west2":              true,
-		"us-west3":              true,
-		"us-west4":              true,
-		"us-west5":              true,
+		"us-central1": true,
+		"us-east1":    true,
+		"us-east4":    true,
+		"us-east5":    true,
+		"us-south1":   true,
+		"us-west1":    true,
+		"us-west2":    true,
+		"us-west3":    true,
+		"us-west4":    true,
+		"us-west5":    true,
 		// Other regions
 		"northamerica-northeast1": true,
 		"northamerica-northeast2": true,

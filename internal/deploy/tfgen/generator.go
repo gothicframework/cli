@@ -259,9 +259,11 @@ func (g *Generator) writeGcpVars(workDir string, params TfGenParams, enableDomai
 }
 
 // writeGcpEnvResolved builds env_resolved.tf.json for GCP: the locals.env_vars
-// map (raw values only — SSM/Secrets Manager sources are rejected) plus the
-// custom_domain local. A `"data": {}` block is invalid config, and GCP
-// resolution emits no data sources today, so no data block is ever written.
+// map for raw values (Secret Manager entries ride as Cloud Run secret
+// references in resources.tf.json, so their values never enter the locals)
+// plus the custom_domain local. A `"data": {}` block is invalid config, and
+// GCP env resolution emits no data sources, so no data block is ever written
+// here.
 func (g *Generator) writeGcpEnvResolved(workDir string, params TfGenParams) error {
 	localEnv, err := GcpEnvLocals(params.EnvVars)
 	if err != nil {

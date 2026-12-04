@@ -1,8 +1,8 @@
 package tfgen
 
-// GCP stack generation tests. The pure layer — file materialization, env
-// resolution, domain-mapping gating, and the raw-only source restriction —
-// runs against a temp working dir with no tofu and no gcloud involved.
+// GCP stack generation tests. The pure layer (file materialization, env
+// resolution, domain-mapping gating, and source validation) runs against a
+// temp working dir with no tofu and no gcloud involved.
 
 import (
 	"encoding/json"
@@ -29,7 +29,10 @@ func gcpParams(workDir string) TfGenParams {
 		// layout and the page-wasm bootstrap append to /public/* URLs.
 		AssetsVersion: "1733241600",
 		EnvVars: map[string]config.EnvValue{
-			"MY_VAR": config.EnvValue{Source: config.RawEnv, Value: "hello"},
+			// The engine injects the provider marker into EnvVars on every GCP
+			// deploy; the generator must not append a second copy of it.
+			"GOTHIC_PROVIDER": config.EnvValue{Source: config.RawEnv, Value: "GCP"},
+			"MY_VAR":          config.EnvValue{Source: config.RawEnv, Value: "hello"},
 		},
 		InfraDir: filepath.Join(workDir, "no-infra"),
 	}
@@ -46,6 +49,17 @@ func readJSONFile(t *testing.T, path string) map[string]any {
 		t.Fatalf("unmarshal %s: %v", path, err)
 	}
 	return doc
+}
+
+// gcpSecretGrants returns the google_secret_manager_secret_iam_member resource
+// map from a generated resources.tf.json document.
+func gcpSecretGrants(t *testing.T, res map[string]any) map[string]any {
+	t.Helper()
+	grants, ok := res["resource"].(map[string]any)["google_secret_manager_secret_iam_member"].(map[string]any)
+	if !ok {
+		t.Fatal("google_secret_manager_secret_iam_member resource missing")
+	}
+	return grants
 }
 
 // TestGcpPrepareGeneratesStack verifies the full GCP working-dir contract: the
@@ -93,17 +107,29 @@ func TestGcpPrepareGeneratesStack(t *testing.T) {
 		t.Error("container env missing GOTHIC_ASSETS_VERSION (every GCP deploy stamps its /public/* asset URLs)")
 	}
 	gotVar := false
+	providerCount := 0
 	for _, e := range env {
 		pair := e.(map[string]interface{})
-		if pair["name"] == "MY_VAR" {
+		switch pair["name"] {
+		case "MY_VAR":
 			gotVar = true
-			if pair["value"] != `local.env_vars["MY_VAR"]` {
-				t.Errorf("MY_VAR env value = %v, want the local.env_vars reference", pair["value"])
+			// The value must be a Terraform interpolation, not the literal text
+			// local.env_vars["MY_VAR"]: Cloud Run would receive that text verbatim.
+			if want := `${local.env_vars["MY_VAR"]}`; pair["value"] != want {
+				t.Errorf("MY_VAR env value = %v, want the interpolation %s", pair["value"], want)
+			}
+		case "GOTHIC_PROVIDER":
+			providerCount++
+			if want := `${local.env_vars["GOTHIC_PROVIDER"]}`; pair["value"] != want {
+				t.Errorf("GOTHIC_PROVIDER env value = %v, want the interpolation %s", pair["value"], want)
 			}
 		}
 	}
 	if !gotVar {
 		t.Error("container env missing MY_VAR entry")
+	}
+	if providerCount != 1 {
+		t.Errorf("GOTHIC_PROVIDER env entries = %d, want exactly 1 (the engine injects it once)", providerCount)
 	}
 
 	// env_resolved.tf.json resolves the raw env value into locals.
@@ -143,6 +169,35 @@ func TestGcpPrepareGeneratesStack(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(workDir, name)); err == nil {
 			t.Errorf("%s must not be generated for GCP", name)
 		}
+	}
+}
+
+// TestGcpEnvListSingleProviderEntry pins the provider dedupe: the engine
+// injects GOTHIC_PROVIDER into EnvVars, and gcpEnvList must not append a
+// second, non-interpolated copy. Every raw value must interpolate.
+func TestGcpEnvListSingleProviderEntry(t *testing.T) {
+	env, _, err := gcpEnvList(TfGenParams{
+		AssetsVersion: "1733241600",
+		EnvVars: map[string]config.EnvValue{
+			"GOTHIC_PROVIDER": config.Env("GCP"),
+			"PLAIN_VAR":       config.Env("plain-ok"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("gcpEnvList: %v", err)
+	}
+	byName := map[string][]string{}
+	for _, e := range env {
+		pair := e.(map[string]interface{})
+		name, _ := pair["name"].(string)
+		value, _ := pair["value"].(string)
+		byName[name] = append(byName[name], value)
+	}
+	if got := byName["GOTHIC_PROVIDER"]; len(got) != 1 {
+		t.Fatalf("GOTHIC_PROVIDER entries = %d (%v), want exactly 1", len(got), got)
+	}
+	if got := byName["PLAIN_VAR"]; len(got) != 1 || got[0] != `${local.env_vars["PLAIN_VAR"]}` {
+		t.Errorf("PLAIN_VAR = %v, want one ${local.env_vars[...]} interpolation", got)
 	}
 }
 
@@ -552,10 +607,10 @@ func equalStrings(v any, want []string) bool {
 	return true
 }
 
-// TestGcpRejectsSSMSecretsSources verifies that GCP env/domain values sourced
-// from SSM or Secrets Manager fail generation loudly instead of emitting AWS
-// data sources into a google-only stack.
-func TestGcpRejectsSSMSecretsSources(t *testing.T) {
+// TestGcpRejectsUnsupportedSources verifies that the sources GCP cannot
+// express fail generation loudly: SSM has no GCP equivalent, and the Cloud Run
+// domain mapping takes a raw domain (no secret reference).
+func TestGcpRejectsUnsupportedSources(t *testing.T) {
 	g := NewGenerator()
 
 	ssmVar := config.EnvValue{Source: config.SSMParamEnv, Value: "/app/secret"}
@@ -566,21 +621,212 @@ func TestGcpRejectsSSMSecretsSources(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error for an SSM-sourced ENV on GCP")
 	}
-	if !strings.Contains(err.Error(), "ENV") {
-		t.Errorf("error should name the offending field, got: %v", err)
+	if !strings.Contains(err.Error(), "ENV") || !strings.Contains(err.Error(), "AWS-only") {
+		t.Errorf("error should name the offending field and the AWS-only source, got: %v", err)
 	}
 
-	// Same restriction for the CustomDomain.
-	secretDomain := config.EnvValue{Source: config.SecretsManagerEnv, Value: "app/domain"}
-	workDir = t.TempDir()
-	params = gcpParams(workDir)
-	params.CustomDomain = &secretDomain
-	err = g.Prepare(workDir, params)
-	if err == nil {
-		t.Fatal("expected an error for a Secrets Manager-sourced CustomDomain on GCP")
+	// The domain mapping has no secret reference: both non-raw sources fail.
+	for _, source := range []config.EnvSource{config.SSMParamEnv, config.SecretsManagerEnv} {
+		domain := config.EnvValue{Source: source, Value: "app/domain"}
+		workDir = t.TempDir()
+		params = gcpParams(workDir)
+		params.CustomDomain = &domain
+		err = g.Prepare(workDir, params)
+		if err == nil {
+			t.Fatalf("expected an error for a source-%d CustomDomain on GCP", source)
+		}
+		if !strings.Contains(err.Error(), "CustomDomain") {
+			t.Errorf("error should name the offending field, got: %v", err)
+		}
 	}
-	if !strings.Contains(err.Error(), "CustomDomain") {
-		t.Errorf("error should name the offending field, got: %v", err)
+}
+
+// TestGcpSecretManagerEnv verifies the Secret Manager ENV path on the default
+// (basic) profile: the container env carries a Cloud Run secret reference
+// (value_from.secret_key_ref, name + latest) instead of a literal, the secret
+// stays out of locals (so its value never reaches state), the default compute
+// service account is granted secretAccessor through the google_project
+// number, and the service waits for that grant.
+func TestGcpSecretManagerEnv(t *testing.T) {
+	g := NewGenerator()
+	workDir := t.TempDir()
+
+	params := gcpParams(workDir)
+	params.EnvVars["API_KEY"] = config.SecretsManager("app-api-key")
+	if err := g.Prepare(workDir, params); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+
+	res := readJSONFile(t, filepath.Join(workDir, "resources.tf.json"))
+	crun := res["resource"].(map[string]any)["google_cloud_run_service"].(map[string]any)["main"].(map[string]any)
+	env := crun["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)["env"].([]any)
+
+	var secretEntry map[string]any
+	for _, e := range env {
+		pair := e.(map[string]any)
+		if pair["name"] == "API_KEY" {
+			secretEntry = pair
+		}
+	}
+	if secretEntry == nil {
+		t.Fatal("container env missing the API_KEY entry")
+	}
+	if _, ok := secretEntry["value"]; ok {
+		t.Errorf("API_KEY must not carry a plain value: %v", secretEntry)
+	}
+	ref := secretEntry["value_from"].(map[string]any)["secret_key_ref"].(map[string]any)
+	if ref["name"] != "app-api-key" {
+		t.Errorf("secret_key_ref.name = %v, want app-api-key", ref["name"])
+	}
+	if ref["key"] != "latest" {
+		t.Errorf("secret_key_ref.key = %v, want latest", ref["key"])
+	}
+
+	// The secret is not baked into locals (nothing about its value reaches
+	// the OpenTofu state); the raw entry stays there.
+	envDoc := readJSONFile(t, filepath.Join(workDir, "env_resolved.tf.json"))
+	localEnv := envDoc["locals"].(map[string]any)["env_vars"].(map[string]any)
+	if _, ok := localEnv["API_KEY"]; ok {
+		t.Error("API_KEY must not appear in locals.env_vars: Cloud Run resolves the secret at runtime")
+	}
+	if localEnv["MY_VAR"] != "hello" {
+		t.Errorf("locals.env_vars.MY_VAR = %v, want hello", localEnv["MY_VAR"])
+	}
+
+	// The runtime identity on the basic profile is the default compute
+	// service account, built from the project number.
+	grants := gcpSecretGrants(t, res)
+	if len(grants) != 1 {
+		t.Fatalf("secret grants = %d, want 1", len(grants))
+	}
+	var grant map[string]any
+	for _, g := range grants {
+		grant = g.(map[string]any)
+	}
+	if grant["secret_id"] != "projects/my-project-id/secrets/app-api-key" {
+		t.Errorf("secret_id = %v, want the project-qualified secret", grant["secret_id"])
+	}
+	if grant["role"] != "roles/secretmanager.secretAccessor" {
+		t.Errorf("role = %v, want roles/secretmanager.secretAccessor", grant["role"])
+	}
+	wantMember := "serviceAccount:${data.google_project.project.number}-compute@developer.gserviceaccount.com"
+	if grant["member"] != wantMember {
+		t.Errorf("member = %v, want the default compute service account", grant["member"])
+	}
+	project := res["data"].(map[string]any)["google_project"].(map[string]any)["project"].(map[string]any)
+	if project["project_id"] != "${var.project}" {
+		t.Errorf("google_project.project_id = %v, want ${var.project}", project["project_id"])
+	}
+
+	// The service waits for the grant so its first revision can boot.
+	dependsOn := crun["depends_on"].([]any)
+	if len(dependsOn) != 1 || !strings.HasPrefix(dependsOn[0].(string), "google_secret_manager_secret_iam_member.secret_") {
+		t.Errorf("service depends_on = %v, want the secret grant", dependsOn)
+	}
+}
+
+// TestGcpSecretManagerEnvCDNProfile verifies the same feature on the CDN
+// profile: the service runs as the app service account, so the grant targets
+// that account and no google_project lookup is needed.
+func TestGcpSecretManagerEnvCDNProfile(t *testing.T) {
+	g := NewGenerator()
+	workDir := t.TempDir()
+
+	params := gcpParams(workDir)
+	params.Serving = config.GCPCDNWithLoadBalancer
+	params.EnvVars["API_KEY"] = config.SecretsManager("app-api-key")
+	if err := g.Prepare(workDir, params); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+
+	res := readJSONFile(t, filepath.Join(workDir, "resources.tf.json"))
+	grants := gcpSecretGrants(t, res)
+	if len(grants) != 1 {
+		t.Fatalf("secret grants = %d, want 1", len(grants))
+	}
+	for _, g := range grants {
+		grant := g.(map[string]any)
+		if grant["member"] != "serviceAccount:${google_service_account.app.email}" {
+			t.Errorf("CDN member = %v, want the app service account", grant["member"])
+		}
+	}
+	if data, ok := res["data"].(map[string]any); ok {
+		if _, ok := data["google_project"]; ok {
+			t.Error("the CDN profile grants the app service account and must not consult google_project")
+		}
+	}
+}
+
+// TestGcpSecretManagerEnvSharesGrant verifies two ENV entries that read the
+// same secret share one IAM grant (grants are per secret, not per env var).
+func TestGcpSecretManagerEnvSharesGrant(t *testing.T) {
+	g := NewGenerator()
+	workDir := t.TempDir()
+
+	params := gcpParams(workDir)
+	params.EnvVars["API_KEY"] = config.SecretsManager("shared-secret")
+	params.EnvVars["API_KEY_SECONDARY"] = config.SecretsManager("shared-secret")
+	if err := g.Prepare(workDir, params); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+
+	res := readJSONFile(t, filepath.Join(workDir, "resources.tf.json"))
+	grants := gcpSecretGrants(t, res)
+	if len(grants) != 1 {
+		t.Fatalf("secret grants = %d, want 1 shared by both ENV entries", len(grants))
+	}
+	crun := res["resource"].(map[string]any)["google_cloud_run_service"].(map[string]any)["main"].(map[string]any)
+	if deps := crun["depends_on"].([]any); len(deps) != 1 {
+		t.Errorf("service depends_on = %v, want one distinct grant", deps)
+	}
+}
+
+// TestGcpEnvLocalsOmitsSecretValues pins the state boundary at the function
+// level: a Secret Manager entry is validated but never becomes a local, so its
+// value cannot reach env_resolved.tf.json (or the OpenTofu state).
+func TestGcpEnvLocalsOmitsSecretValues(t *testing.T) {
+	locals, err := GcpEnvLocals(map[string]config.EnvValue{
+		"MY_VAR":  config.Env("hello"),
+		"API_KEY": config.SecretsManager("app-api-key"),
+	})
+	if err != nil {
+		t.Fatalf("GcpEnvLocals: %v", err)
+	}
+	if locals["MY_VAR"] != "hello" {
+		t.Errorf("MY_VAR = %q, want hello", locals["MY_VAR"])
+	}
+	if _, ok := locals["API_KEY"]; ok {
+		t.Error("API_KEY must not become a local: Cloud Run resolves the secret at runtime")
+	}
+}
+
+// TestGcpSecretManagerEnvValidation pins the GCP form of the builder: the bare
+// secret name, latest version, no .Get (Cloud Run injects the whole value).
+func TestGcpSecretManagerEnvValidation(t *testing.T) {
+	tests := []struct {
+		name   string
+		value  config.EnvValue
+		errHas string
+	}{
+		{"path from an AWS config", config.SecretsManager("/myapp/dev/api-key"), "secret NAME"},
+		{"versioned name", config.EnvValue{Source: config.SecretsManagerEnv, Value: "api-key:3"}, "secret NAME"},
+		{"empty name", config.SecretsManager(""), "secret NAME"},
+		{"json key", config.SecretsManager("api-key").Get("secret-key"), ".Get"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewGenerator()
+			workDir := t.TempDir()
+			params := gcpParams(workDir)
+			params.EnvVars["API_KEY"] = tt.value
+			err := g.Prepare(workDir, params)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if !strings.Contains(err.Error(), tt.errHas) {
+				t.Errorf("error = %v, want it to mention %q", err, tt.errHas)
+			}
+		})
 	}
 }
 
