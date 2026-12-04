@@ -2,13 +2,19 @@ package tofu
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	cli "github.com/gothicframework/cli/v4/internal/cli"
 	"github.com/gothicframework/cli/v4/internal/deploy/docker"
@@ -127,6 +133,12 @@ func (e *GcpEngine) Prepare(ctx context.Context, stage string) error {
 	// pointer means the stage serves no custom domain.
 	params.CustomDomain = stageCfg.CustomDomain
 	params.EnvVars["GOTHIC_PROVIDER"] = config.EnvValue{Source: config.RawEnv, Value: "GCP"}
+	// Every GCP deploy stamps its /public/* asset URLs with a build-unique
+	// version (the layout and the page-wasm bootstrap append it as ?v=): the
+	// browser treats a changed tag as a new resource, so a redeploy shows on
+	// a plain reload, and the stamped assets cache immutably. The value is
+	// sanitized by the runtime before it lands in an URL.
+	params.AssetsVersion = strconv.FormatInt(time.Now().Unix(), 10)
 
 	if err := e.tfgen.Prepare(e.workDir, params); err != nil {
 		return fmt.Errorf("generating tofu working directory: %w", err)
@@ -275,6 +287,183 @@ func (e *GcpEngine) Destroy(ctx context.Context) error {
 	return nil
 }
 
+// Post-apply serving wait constants: the poll rhythm. The wait itself is
+// unbounded — "Deploy complete" means the site is actually answering, the
+// same guarantee the AWS path gets from the tofu graph — so a slow
+// certificate issuance never turns into a failed deploy; Ctrl+C is the
+// user's way out and the progress line shows liveness while it waits.
+const (
+	gcpServePollEvery  = 15 * time.Second
+	gcpServeProgressAt = 30 * time.Second
+	// Consecutive unreadable status checks end the wait: a certificate that
+	// cannot be described is not going to activate during this deploy.
+	gcpServeMaxStatusFails = 3
+	// The well-known apex load balancer address the stack itself writes into
+	// the zone's A record: every domain-mapping certificate fronts it, so a
+	// direct dial with the stage domain as SNI reaches the mapping's edge.
+	gcpMappingProbeIP = "216.239.32.21"
+)
+
+// GcpServeStatus reports the post-apply readiness outcome.
+type GcpServeStatus struct {
+	// Live: a completed TLS handshake + HTTP exchange through the load
+	// balancer (any HTTP status counts: the app's response codes are the
+	// app's business).
+	Live bool
+	// Cert: the last observed managed-certificate status ("" when no status
+	// could be read).
+	Cert string
+}
+
+// WaitServing holds the deploy until the serving profile's certificate is
+// active and the stage domain answers over HTTPS: the LB certificate on the
+// CDN profile (probed at the load balancer's IP), the domain mapping's
+// certificate on Basic with a domain (probed at the mapping's edge). Google
+// provisions the certificates asynchronously after apply (tofu returns with
+// the certificate in PROVISIONING), so without this hold the first deploy of
+// a domain would report success while the URL still refuses the TLS
+// handshake. The AWS path gets the same guarantee inside the tofu graph,
+// where the CloudFront distribution is gated on
+// aws_acm_certificate_validation.
+//
+// A stage with no domain (Basic without CustomDomain) returns immediately:
+// its run.app URL is live when apply returns.
+//
+// The wait is unbounded — "Deploy complete" means the site is actually
+// answering, like the AWS path. Ctrl+C is the user's way out, the progress
+// line shows liveness while waiting, and consecutive unreadable certificate
+// status reads (gcloud broken) end the wait without failing the deploy.
+func (e *GcpEngine) WaitServing(ctx context.Context, outputs map[string]string, progress func(elapsed time.Duration, cert string)) (bool, string, error) {
+	certName := outputs["ssl_certificate_name"]
+	lbIP := outputs["lb_ip"]
+	domain := outputs["custom_domain"]
+	lbProfile := certName != "" && lbIP != "" && domain != ""
+
+	// Nothing to wait for: the run.app URL is live when apply returns
+	// (Basic profile without a stage domain).
+	if !lbProfile && domain == "" {
+		return true, "", nil
+	}
+
+	probeAddr := net.JoinHostPort(lbIP, "443")
+	readStatus := func(ctx context.Context) (string, error) {
+		out, _, err := GcloudCmdRunner(ctx, "compute", "ssl-certificates", "describe", certName,
+			"--project", e.config.Deploy.Providers.GCP.Project, "--format=value(managed.status)")
+		return strings.TrimSpace(out), err
+	}
+	if !lbProfile {
+		// Basic profile with a stage domain: the Cloud Run domain mapping
+		// provisions its certificate asynchronously too (HTTPS refuses the
+		// handshake until it is ACTIVE). The mapping's own serving records
+		// all front the same Google load balancer addresses the stack wrote
+		// (the well-known apex trio for apex domains), so the probe dials
+		// the first of them directly; there is no per-certificate status to
+		// poll, so the reader stays empty and the probe is the live check.
+		probeAddr = net.JoinHostPort(gcpMappingProbeIP, "443")
+		readStatus = func(ctx context.Context) (string, error) { return "", nil }
+	}
+
+	st := waitGcpServing(ctx,
+		readStatus,
+		func(ctx context.Context) (bool, error) {
+			return probeGcpHTTPS(ctx, domain, probeAddr)
+		},
+		serveWait{pollEvery: gcpServePollEvery, progressAt: gcpServeProgressAt},
+		progress)
+	return st.Live, st.Cert, nil
+}
+
+// serveWait carries the wait's timing knobs (the real deploy uses the package
+// constants; tests pass scaled-down ones).
+type serveWait struct {
+	pollEvery  time.Duration
+	progressAt time.Duration
+}
+
+// waitGcpServing polls until a probe through the edge succeeds: the wait is
+// unbounded (the AWS path behaves the same, gating the distribution on the
+// certificate validation), so a slow certificate never turns into a failed
+// deploy — the user's Ctrl+C is the way out, and the progress line keeps
+// showing liveness while it waits. Each cycle probes first (a redeploy of an
+// existing domain serves instantly, spending zero waits), then reads the
+// certificate status: after ACTIVE it re-probes right away, since edge
+// serving follows within moments. Consecutive unreadable status reads end the
+// wait (a certificate that cannot be described is not going to activate).
+// progress is invoked at most once per cfg.progressAt while waiting.
+func waitGcpServing(ctx context.Context, readStatus func(context.Context) (string, error), probe func(context.Context) (bool, error), cfg serveWait, progress func(elapsed time.Duration, cert string)) GcpServeStatus {
+	start := time.Now()
+	lastProgress := start
+	cert := ""
+	fails := 0
+	for {
+		if live, err := probe(ctx); err == nil && live {
+			return GcpServeStatus{Live: true, Cert: cert}
+		}
+		if status, err := readStatus(ctx); err != nil {
+			fails++
+			if fails >= gcpServeMaxStatusFails {
+				return GcpServeStatus{Live: false, Cert: cert}
+			}
+		} else {
+			fails = 0
+			cert = status
+			if status == "ACTIVE" {
+				if live, err := probe(ctx); err == nil && live {
+					return GcpServeStatus{Live: true, Cert: cert}
+				}
+			}
+		}
+		if ctx.Err() != nil {
+			return GcpServeStatus{Live: false, Cert: cert}
+		}
+		if progress != nil && time.Since(lastProgress) >= cfg.progressAt {
+			lastProgress = time.Now()
+			progress(time.Since(start), cert)
+		}
+		select {
+		case <-ctx.Done():
+			return GcpServeStatus{Live: false, Cert: cert}
+		case <-time.After(cfg.pollEvery):
+		}
+	}
+}
+
+// gcpProbeTrust optionally adds trusted roots to probeGcpHTTPS's TLS config
+// (tests inject a local CA; production leaves it nil for the system roots).
+var gcpProbeTrust *x509.CertPool
+
+// probeGcpHTTPS dials the load balancer's IP directly (no DNS dependency: the
+// record's public propagation can lag behind the stack that just wrote it),
+// completing the TLS handshake with the stage domain as SNI and then a plain
+// GET. Any completed exchange proves the edge serves the domain; transport
+// failures just mean "not yet".
+func probeGcpHTTPS(ctx context.Context, domain, lbAddr string) (bool, error) {
+	tr := &http.Transport{
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			raw, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", lbAddr)
+			if err != nil {
+				return nil, err
+			}
+			tlsConn := tls.Client(raw, &tls.Config{ServerName: domain, MinVersion: tls.VersionTLS12, RootCAs: gcpProbeTrust})
+			if err := tlsConn.HandshakeContext(ctx); err != nil {
+				raw.Close()
+				return nil, err
+			}
+			return tlsConn, nil
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://"+domain+"/", nil)
+	if err != nil {
+		return false, err
+	}
+	client := &http.Client{Timeout: 15 * time.Second, Transport: tr}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, nil
+	}
+	resp.Body.Close()
+	return true, nil
+}
 // initTofu resolves the tofu binary and constructs the terraform-exec runner
 // bound to the generated work dir, streaming output live to the terminal.
 func (e *GcpEngine) initTofu(ctx context.Context) error {

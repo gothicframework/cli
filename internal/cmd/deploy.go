@@ -178,6 +178,28 @@ func (command *DeployCommand) Deploy(stage string, action string) error {
 		if err != nil {
 			return err
 		}
+		// The managed certificate of the serving profile is provisioned
+		// asynchronously by Google (the LB certificate on the CDN profile,
+		// the domain mapping's certificate on Basic with a domain): hold the
+		// deploy until the site URL actually answers over HTTPS, so "Deploy
+		// complete" means the same thing it means on AWS (where the
+		// CloudFront distribution is gated on the ACM validation inside the
+		// tofu graph). Basic without a domain has nothing to wait for (the
+		// engine no-ops).
+		if config.Deploy.Target == gothic_cli.GCP {
+			if gcpEngine, ok := engine.(*tofu.GcpEngine); ok {
+				deployPhase("Waiting for the domain's HTTPS to serve")
+				live, _, err := gcpEngine.WaitServing(ctx, outputs, func(elapsed time.Duration, cert string) {
+					fmt.Println(paint(clrYellow, fmt.Sprintf("  still waiting (%.0f s elapsed, certificate status: %s)", elapsed.Seconds(), cert)))
+				})
+				if err != nil {
+					return err
+				}
+				if !live {
+					fmt.Println(paint(clrYellow, "⚠ could not verify that the site is serving (the certificate status stayed unreadable) — the resources are all created and the site URL opens once Google's issuance finishes."))
+				}
+			}
+		}
 		if basicGCP := config.Deploy.Target == gothic_cli.GCP && config.Deploy.Providers.GCP.Serving == gothic_config.GCPCloudRunBasic; basicGCP {
 			// The basic profile has no asset bucket: the assets ride inside the
 			// container image (baked with the binary on EMBEDDED, copied next to
