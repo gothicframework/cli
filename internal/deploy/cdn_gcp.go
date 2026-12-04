@@ -123,16 +123,13 @@ func (c *GcpCDN) contentTypeForPath(key string) string {
 	}
 }
 
-// cacheControlForPath returns the Cache-Control header for each uploaded GCS object.
-// Images are cached immutably for a year; everything else gets a 1-day TTL with
-// stale-while-revalidate, since assets may change on the next deploy under the same key.
+// cacheControlForPath returns the Cache-Control header stored on each uploaded
+// GCS object. Every GCP deploy stamps /public/* URLs with ?v=<build> (the
+// container env the layout and the page-wasm bootstrap read), so the browser
+// cache can pin a year without pinning stale content: a new build changes the
+// stamped URL and the browser fetches the fresh asset.
 func (c *GcpCDN) cacheControlForPath(key string) string {
-	switch strings.ToLower(filepath.Ext(key)) {
-	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg", ".ico":
-		return "public, max-age=31536000, immutable"
-	default:
-		return "public, max-age=86400, stale-while-revalidate=604800"
-	}
+	return "public, max-age=31536000, immutable"
 }
 
 // RemoveAssets deletes every object in bucketName. GCS objects are listed and

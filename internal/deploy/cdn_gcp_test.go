@@ -27,7 +27,7 @@ func TestGcpCDNUploadObjectGzipContentTypeAndEncoding(t *testing.T) {
 
 	// Cache-control for .wasm.gz should be 1-day TTL
 	cc := cdn.cacheControlForPath("app.wasm.gz")
-	if cc != "public, max-age=86400, stale-while-revalidate=604800" {
+	if cc != "public, max-age=31536000, immutable" {
 		t.Errorf("cacheControlForPath(.wasm.gz) = %q, want public, max-age=86400, stale-while-revalidate=604800", cc)
 	}
 }
@@ -48,7 +48,7 @@ func TestGcpCDNUploadObjectBrotliContentTypeAndEncoding(t *testing.T) {
 
 	// Cache-control for .wasm.br should be 1-day TTL
 	cc := cdn.cacheControlForPath("app.wasm.br")
-	if cc != "public, max-age=86400, stale-while-revalidate=604800" {
+	if cc != "public, max-age=31536000, immutable" {
 		t.Errorf("cacheControlForPath(.wasm.br) = %q, want public, max-age=86400, stale-while-revalidate=604800", cc)
 	}
 }
