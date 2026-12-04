@@ -124,10 +124,39 @@ func TestInitCreatesRootFiles(t *testing.T) {
 		"gothic.config.go",
 		"makefile",
 		"tailwind.config.js",
+		"AGENTS.md",
 	}
 	for _, f := range expected {
 		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
 			t.Errorf("missing root file: %s", f)
+		}
+	}
+}
+
+func TestInitCreatesAgentsMd(t *testing.T) {
+	dir := t.TempDir()
+	if err := runInitInDir(t, dir); err != nil {
+		t.Fatalf("initializeProject: %v", err)
+	}
+
+	data, err := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+	if err != nil {
+		t.Fatalf("reading AGENTS.md: %v", err)
+	}
+	content := string(data)
+	for _, want := range []string{
+		"Gothic Framework",
+		"gothic-philosophy",
+		"skillsearch",
+		"_gothicframework/mcp",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("AGENTS.md should mention %q", want)
+		}
+	}
+	for _, banned := range []string{"/home/", "/Users/", "C:\\"} {
+		if strings.Contains(content, banned) {
+			t.Errorf("AGENTS.md must stay portable (tools described by protocol), found %q", banned)
 		}
 	}
 }

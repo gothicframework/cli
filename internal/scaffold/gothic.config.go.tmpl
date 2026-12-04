@@ -25,7 +25,7 @@ var Config = gothic.Config{
 	//     DISK: the app serves it from ./public in every env (ship public/ with the binary).
 	//     EMBEDDED: baked into the binary via go:embed (single self-contained binary).
 	//   CacheConfig: optional backend settings (Redis URL, compression, ...).
-	//     &gothic.CacheConfig{MaxEntries: 10000} — optional: bound the in-memory cache (0 = unbounded; large sites prefer REDIS)
+	//     &gothic.CacheConfig{MaxEntries: 10000} - optional: bound the in-memory cache (0 = unbounded; large sites prefer REDIS)
 	Runtime: gothic.RuntimeConfig{
 		CacheStrategy:         gothic.CACHE_CONTROL_HEADERS,
 		LocalDevelopmentCache: gothic.IN_MEMORY,
@@ -44,13 +44,13 @@ var Config = gothic.Config{
 				Profile:       "default",
 				// CDN tunes how CloudFront caches + forwards the dynamic (server) requests:
 				// which query params, cookies and request headers reach your app AND vary
-				// its cache. The default (this block omitted) keeps ALL query params — so
-				// ?lang=PT and ?lang=ENG render and cache separately — and forwards no
+				// its cache. The default (this block omitted) keeps ALL query params - so
+				// ?lang=PT and ?lang=ENG render and cache separately - and forwards no
 				// cookies or headers. Set each field with the gothic.Allow* builders:
-				//   gothic.AllowAll()                      — every value (the default)
-				//   gothic.AllowNone()                     — none
-				//   gothic.Allow("a", "b")                 — only these
-				//   gothic.AllowAllExcept("utm_source")    — all except these
+				//   gothic.AllowAll()                      - every value (the default)
+				//   gothic.AllowNone()                     - none
+				//   gothic.Allow("a", "b")                 - only these
+				//   gothic.AllowAllExcept("utm_source")    - all except these
 				//
 				// Headers accept only AllowNone() or Allow(...). ⚠ Never Allow the "Host"
 				// or "Authorization" header: CloudFront signs the Lambda Function URL
@@ -70,7 +70,7 @@ var Config = gothic.Config{
 						//
 						// Set CustomDomain + HostedZoneId and Gothic creates + DNS-validates
 						// the ACM certificate for you, in us-east-1, regardless of the stack's
-						// Region — no CertificateArn needed. Provide CertificateArn only to
+						// Region - no CertificateArn needed. Provide CertificateArn only to
 						// reuse an existing us-east-1 certificate instead.
 						// CustomDomain: gothic.SSMParam("/myapp/dev/domain"),
 						// HostedZoneId: gothic.SSMParam("/myapp/dev/hosted-zone-id"),

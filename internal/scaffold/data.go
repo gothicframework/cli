@@ -25,6 +25,9 @@ var tailwindConfig embed.FS
 //go:embed README.md
 var readme embed.FS
 
+//go:embed AGENTS.md
+var agentsMd embed.FS
+
 //go:embed gothic.config.go.tmpl
 var GothicConfigGoTemplate []byte
 
@@ -111,6 +114,7 @@ var DefaultCLIData = GothicCliData{
 		"makefile":           makeFile,
 		"tailwind.config.js": tailwindConfig,
 		"README.md":          readme,
+		"AGENTS.md":          agentsMd,
 	},
 	InitialDirs: []string{
 		// Root Dirs
