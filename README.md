@@ -2,15 +2,15 @@
 
 [![CI](https://github.com/gothicframework/cli/actions/workflows/ci.yml/badge.svg)](https://github.com/gothicframework/cli/actions/workflows/ci.yml)
 
-# Gothic Framework — CLI (`gothic`)
+# Gothic Framework - CLI (`gothic`)
 
-**Gothic Framework** is a developer-first toolset for building fast, scalable, modern web apps in Go with the **GOTTH stack**: **Go**, **TailwindCSS**, **Templ**, and **HTMX**. Inspired by Next.js, it brings full-stack ergonomics — file-based routing, edge-ready static caching, ISR, image optimization, link prefetching, hot reloading, and one-command cloud deploys — to Go developers.
+**Gothic Framework** is a developer-first toolset for building fast, scalable, modern web apps in Go with the **GOTTH stack**: **Go**, **TailwindCSS**, **Templ**, and **HTMX**. Inspired by Next.js, it brings full-stack ergonomics - file-based routing, edge-ready static caching, ISR, image optimization, link prefetching, hot reloading, and one-command cloud deploys - to Go developers.
 
 This module (`github.com/gothicframework/cli/v4`) is the **`gothic` command-line tool**: scaffolding, dev server, build pipeline, WASM/CSS/image tooling, and deploy. It is the only piece you install; the code your app *imports* lives in the companion modules:
 
-- **[`github.com/gothicframework/core`](https://github.com/gothicframework/core)** — the runtime library (`config`, `router`, `wasm`, `runtimeassets`, `render`, …).
-- **[`github.com/gothicframework/components`](https://github.com/gothicframework/components)** — reusable UI components (`RuntimeScripts`, `Styles`, `StatefulComponentOf`, `OptimizedImage`).
-- **[`github.com/gothicframework/middlewares`](https://github.com/gothicframework/middlewares)** — the one-line chi runtime middleware.
+- **[`github.com/gothicframework/core`](https://github.com/gothicframework/core)** - the runtime library (`config`, `router`, `wasm`, `runtimeassets`, `render`, …).
+- **[`github.com/gothicframework/components`](https://github.com/gothicframework/components)** - reusable UI components (`RuntimeScripts`, `Styles`, `StatefulComponentOf`, `OptimizedImage`).
+- **[`github.com/gothicframework/middlewares`](https://github.com/gothicframework/middlewares)** - the one-line chi runtime middleware.
 
 `gothic init` wires all of these into a new project for you.
 
@@ -30,7 +30,7 @@ This puts a `gothic` executable on your `PATH` (in `$(go env GOPATH)/bin`). Veri
 gothic version
 ```
 
-> The binary is named `gothic` (not `cli`) because the entrypoint lives in `cmd/gothic/` — `go install` names the binary after that leaf directory. The `/v3` in the module path is Go's major-version suffix and is independent of the binary name.
+> The binary is named `gothic` (not `cli`) because the entrypoint lives in `cmd/gothic/` - `go install` names the binary after that leaf directory. The `/v4` in the module path is Go's major-version suffix and is independent of the binary name.
 
 ### Scaffold a new project
 
@@ -38,18 +38,18 @@ gothic version
 gothic init github.com/you/my-app
 ```
 
-Pass your Go module path and `init` runs fully non-interactively: the module is used as-is and the project name is **derived from it** — the last path segment, minus any `/vN` major-version suffix (so `github.com/you/my-app/v3` → `my-app`). Omit the argument to be prompted for the module. `init` scaffolds the project, pins the framework libraries in `go.mod`, and runs `go mod tidy` so the project is ready to build. The derived `ProjectName` is written into `gothic.config.go` and can be edited afterward.
+Pass your Go module path and `init` runs fully non-interactively: the module is used as-is and the project name is **derived from it** - the last path segment, minus any `/vN` major-version suffix (so `github.com/you/my-app/v3` → `my-app`). Omit the argument to be prompted for the module. `init` scaffolds the project, pins the framework libraries in `go.mod`, and runs `go mod tidy` so the project is ready to build. The derived `ProjectName` is written into `gothic.config.go` and can be edited afterward.
 
 ---
 
 ## Prerequisites
 
-- **Go 1.25+** — used to build your app and run deploy lifecycle hooks.
-- **Docker daemon running** *(deploy-time only)* — Gothic builds your Lambda container image via the Docker SDK and pushes it to ECR. The daemon must be reachable at deploy time.
-- **AWS credentials configured** *(deploy-time only)* — via the shared config file (`~/.aws/config` / `~/.aws/credentials`) or environment variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`). The `Profile` field in `gothic.config.go` selects the shared profile.
-- **OpenTofu** — **no manual install required.** The CLI downloads a pinned OpenTofu release to `.gothicCli/bin/tofu` on the first deploy and reuses it afterward. Point `TofuBinaryPath` at a pre-installed binary to skip the download.
+- **Go 1.25+** - used to build your app and run deploy lifecycle hooks.
+- **Docker daemon running** *(deploy-time only)* - Gothic builds your Lambda container image via the Docker SDK and pushes it to ECR. The daemon must be reachable at deploy time.
+- **AWS credentials configured** *(deploy-time only)* - via the shared config file (`~/.aws/config` / `~/.aws/credentials`) or environment variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`). The `Profile` field in `gothic.config.go` selects the shared profile.
+- **OpenTofu** - **no manual install required.** The CLI downloads a pinned OpenTofu release to `.gothicCli/bin/tofu` on the first deploy and reuses it afterward. Point `TofuBinaryPath` at a pre-installed binary to skip the download.
 
-> Local development (`gothic build`, `gothic hot-reload`, `gothic wasm`, `gothic css`) needs only Go — Docker and AWS credentials are deploy-time concerns.
+> Local development (`gothic build`, `gothic hot-reload`, `gothic wasm`, `gothic css`) needs only Go - Docker and AWS credentials are deploy-time concerns.
 
 ---
 
@@ -85,9 +85,9 @@ import (
 
 var Config = gothic.Config{
 	ProjectName: "my-app", // used to derive deterministic cloud resource names
-	// Your Go module name is read automatically from go.mod — it is NOT a field here.
+	// Your Go module name is read automatically from go.mod - it is NOT a field here.
 
-	// Optional binary overrides — leave empty to use the CLI-managed defaults:
+	// Optional binary overrides - leave empty to use the CLI-managed defaults:
 	TofuBinaryPath: "", // absolute path to a pre-installed OpenTofu binary (skips auto-download)
 	DockerfilePath: "", // absolute path to a custom deploy Dockerfile (overrides the embedded one)
 	WasmBinary:     "", // absolute path to a tinygo binary override
@@ -106,7 +106,7 @@ var Config = gothic.Config{
 	},
 
 	Deploy: &gothic.DeployConfig{
-		Provider: gothic.AWS, // which cloud to deploy to — v3 ships AWS only
+		Target: gothic.AWS, // which cloud to deploy to: AWS, GCP, or the self-hosted Binary target
 		Providers: gothic.Providers{
 			AWS: gothic.AWSProvider{
 				ServerMemory:  512,         // Lambda memory (MB)
@@ -131,22 +131,25 @@ var Config = gothic.Config{
 
 ### Deploy providers
 
-Deploy is provider-based. `Deploy.Provider` (an enum) selects the target cloud, and `Deploy.Providers.<name>` holds that provider's settings.
+Deploy is target-based: `Deploy.Target` (an enum) selects the active cloud, and `Deploy.Providers.<name>` holds that cloud's settings.
 
-- **`gothic.AWS`** is the only provider available in v3. Its settings live under `Providers.AWS` (region, profile, Lambda memory/timeout, and the per-stage config).
-- The `Provider` enum + `Providers` struct are the extension point for future clouds (GCP, Azure). Selecting an unimplemented provider fails fast with a clear error rather than silently deploying to AWS.
+- **`gothic.AWS`** deploys the AWS stack (Lambda container server, CloudFront CDN, S3 image bucket). AWS is the zero value, so a `Deploy` block that omits `Target` deploys to AWS. Its settings live under `Providers.AWS` (region, profile, Lambda memory/timeout, and the per-stage config).
+- **`gothic.GCP`** deploys to Google Cloud Run, with a basic serving profile or Cloud CDN fronted by a load balancer. Its settings live under `Providers.GCP`.
+- **`gothic.Binary`** is the self-hosted target: the deploy builds the server binary and prints the hosting instructions; no cloud is touched.
+- `Target` is an append-only enum (AWS, GCP, Binary), and each cloud's settings are declared under `Providers`. Pointing `Target` at a cloud with no declared block fails the config load with an error naming both fields.
 
 ### ENV value builders
 
-Each entry in a stage's `ENV` map is produced by one of three builders. Secrets resolved from SSM or Secrets Manager are pulled by OpenTofu data sources at apply time and **never land in plain text in your config**:
+Each entry in a stage's `ENV` map is produced by one of three builders. On AWS, secrets resolved from SSM or Secrets Manager are pulled by OpenTofu data sources at apply time. On GCP, `gothic.SecretsManager` names a Secret Manager secret that Cloud Run reads at runtime through a secret reference, so the value is never stored in the config or the OpenTofu state. In both clouds the secret value **never lands in plain text in your config**:
 
 | Builder | Source | Use for |
 |---|---|---|
 | `gothic.Env("8080")` | Plain string | Non-sensitive config values |
-| `gothic.SSMParam("/path")` | AWS SSM Parameter Store | Config / secrets stored in SSM |
+| `gothic.SSMParam("/path")` | AWS SSM Parameter Store | Config / secrets stored in SSM (AWS only) |
 | `gothic.SecretsManager("/path")` | AWS Secrets Manager | Secrets stored in Secrets Manager |
+| `gothic.SecretsManager("name")` | GCP Secret Manager | Secrets stored in Secret Manager (name only, latest version) |
 
-For a JSON secret, chain `.Get("field")` to pull a single key: `gothic.SecretsManager("/my-app/dev/creds").Get("api-key")`. Any other function in an `ENV` value is rejected by the parser with an actionable error.
+On AWS, chain `.Get("field")` on a JSON secret to pull a single key: `gothic.SecretsManager("/my-app/dev/creds").Get("api-key")`. On GCP, pass the bare secret name and let the app decode any JSON: `.Get` is rejected because Cloud Run injects the whole secret. Any other function in an `ENV` value is rejected by the parser with an actionable error.
 
 ### Lifecycle hooks
 
@@ -169,7 +172,7 @@ gothic deploy --stage dev                 # build, push, apply, sync assets, inv
 gothic deploy --stage dev --action delete # tear the stack down
 ```
 
-Infrastructure is managed as code from embedded OpenTofu `.tf.json` stack files — no `template.yaml`, no SAM CLI. On the first deploy the CLI:
+Infrastructure is managed as code from embedded OpenTofu `.tf.json` stack files - no `template.yaml`, no SAM CLI. On the first deploy the CLI:
 
 1. Runs `BeforeDeploy` (if declared).
 2. Downloads and caches the OpenTofu binary to `.gothicCli/bin/tofu` (reused afterward).
@@ -185,12 +188,12 @@ Infrastructure is managed as code from embedded OpenTofu `.tf.json` stack files 
 
 ## Custom infrastructure (`infra/`)
 
-Need a DynamoDB table, an SQS queue, an extra IAM policy, or any other AWS resource alongside your app? Drop `.tf` or `.tf.json` files into an **`infra/`** folder at your project root. On every deploy the CLI merges them **flat** into the same OpenTofu working directory — so your resources live in the **same module and state** as the Gothic stack (`gothic deploy` provisions them, `--action delete` tears them down, all in one plan/apply).
+Need a DynamoDB table, an SQS queue, an extra IAM policy, or any other AWS resource alongside your app? Drop `.tf` or `.tf.json` files into an **`infra/`** folder at your project root. On every deploy the CLI merges them **flat** into the same OpenTofu working directory - so your resources live in the **same module and state** as the Gothic stack (`gothic deploy` provisions them, `--action delete` tears them down, all in one plan/apply).
 
 Rules:
 
 - Only `*.tf` and `*.tf.json` files directly inside `infra/` are merged; anything else (READMEs, `.gitkeep`, subfolders) is ignored.
-- A file whose name collides with a Gothic-generated file (`main.tf.json`, `variables.tf.json`, `resources.tf.json`, `outputs.tf.json`, `gothic_outputs.tf.json`, `gothic_vars.auto.tfvars.json`, `env_resolved.tf.json`, `gothic_image.auto.tfvars.json`) is **rejected** — rename it.
+- A file whose name collides with a Gothic-generated file (`main.tf.json`, `variables.tf.json`, `resources.tf.json`, `outputs.tf.json`, `gothic_outputs.tf.json`, `gothic_vars.auto.tfvars.json`, `env_resolved.tf.json`, `gothic_image.auto.tfvars.json`) is **rejected** - rename it.
 - Reference the Gothic stack through the **stable `local.gothic_*` contract** instead of Gothic's internal resource addresses (which may change between versions):
 
   | Local | Value |
@@ -206,7 +209,7 @@ Rules:
 
 ### Example: a DynamoDB table your app can read/write
 
-`infra/dynamodb.tf.json` — declare the table and grant the Gothic Lambda role read/write on it via an inline role policy:
+`infra/dynamodb.tf.json` - declare the table and grant the Gothic Lambda role read/write on it via an inline role policy:
 
 ```json
 {
@@ -240,7 +243,7 @@ ENV: map[string]gothic.EnvValue{
 }
 ```
 
-Then read it at runtime and use the AWS SDK — the Lambda already has credentials via its execution role (the same one your `infra/` policy attaches to), so no keys are needed:
+Then read it at runtime and use the AWS SDK - the Lambda already has credentials via its execution role (the same one your `infra/` policy attaches to), so no keys are needed:
 
 ```go
 tableName := os.Getenv("TABLE_NAME")
@@ -272,4 +275,4 @@ The framework's design records ship with the [`core`](https://github.com/gothicf
 
 ## Maintainer docs
 
-- [`docs/patched-tinygo-channel.md`](docs/patched-tinygo-channel.md) — routing Gothic temporarily to a patched TinyGo build, the `‹base›-gothic.‹n›` version convention, and how to cut and retire a patched release.
+- [`docs/patched-tinygo-channel.md`](docs/patched-tinygo-channel.md) - routing Gothic temporarily to a patched TinyGo build, the `‹base›-gothic.‹n›` version convention, and how to cut and retire a patched release.
