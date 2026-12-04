@@ -138,10 +138,10 @@ github.com/google/jsonschema-go v0.4.3 h1:/DBOLZTfDow7pe2GmaJNhltueGTtDKICi8V8p+
 github.com/google/jsonschema-go v0.4.3/go.mod h1:r5quNTdLOYEz95Ru18zA0ydNbBuYoo9tgaYcxEYhJVE=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
 github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
-github.com/gothicframework/components v1.3.1-beta.1 h1:U/bEFenEDHo557UB+nfOlMsLLHkH3M8U+ubEH118xuY=
-github.com/gothicframework/components v1.3.1-beta.1/go.mod h1:RxRMznwoaBPzkUC3U4jxcpvqIoQjQHdBcep8pZkNsK0=
-github.com/gothicframework/core v1.6.1-beta.7 h1:jgbaaFhToOmnImdEp4pJmq+159zEGag1PHHxH4ywPqQ=
-github.com/gothicframework/core v1.6.1-beta.7/go.mod h1:npb/+/DAY6Z5vEtrfopI8py6l+nl6wmaJp+pNWAaJl8=
+github.com/gothicframework/components v1.3.1-beta.2 h1:SBhVhpaLTSiK4jzcPiG4BzvFMTjznXUb+sa5w/7LUh8=
+github.com/gothicframework/components v1.3.1-beta.2/go.mod h1:WaFHV5qogjJA+R+l0ZhRf/UDnCo/Liq8RseXDln5ZPo=
+github.com/gothicframework/core v1.6.1-beta.8 h1:dcF+xkK62yl31rnhX5/n+PBaSKcT9a+fN1kYPJmKtE8=
+github.com/gothicframework/core v1.6.1-beta.8/go.mod h1:wqz7Q/JHK1if/GmU1xc/IO2AjQDV1ISHqfKHqVORVw8=
 github.com/grpc-ecosystem/grpc-gateway/v2 v2.29.0 h1:5VipnvEpbqr2gA2VbM+nYVbkIF28c5ZQfqCBQ5g2xfk=
 github.com/grpc-ecosystem/grpc-gateway/v2 v2.29.0/go.mod h1:Hyl3n6Twe1hvtd9XUXDec4pTvgMSEixRuQKPTMH2bNs=
 github.com/hashicorp/go-cleanhttp v0.5.2 h1:035FKYIWjmULyFRBKPs8TBQoi0x6d9G4xc9neXJWAZQ=
