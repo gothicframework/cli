@@ -25,6 +25,9 @@ func gcpParams(workDir string) TfGenParams {
 		BucketName:  "app-dev-abc123",
 		LambdaName:  "app-dev-abc123",
 		StateBucket: "app-state-abc123",
+		// The engine sets this on every GCP deploy: the build stamp the
+		// layout and the page-wasm bootstrap append to /public/* URLs.
+		AssetsVersion: "1733241600",
 		EnvVars: map[string]config.EnvValue{
 			"MY_VAR": config.EnvValue{Source: config.RawEnv, Value: "hello"},
 		},
@@ -73,8 +76,21 @@ func TestGcpPrepareGeneratesStack(t *testing.T) {
 	crun := res["resource"].(map[string]any)["google_cloud_run_service"].(map[string]any)["main"].(map[string]any)
 	containers := crun["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]interface{})
 	env := containers[0].(map[string]interface{})["env"].([]interface{})
-	if len(env) != 2 {
-		t.Fatalf("container env count = %d, want 2 (GOTHIC_PROVIDER + MY_VAR)", len(env))
+	if len(env) != 3 {
+		t.Fatalf("container env count = %d, want 3 (GOTHIC_PROVIDER + the build stamp + MY_VAR)", len(env))
+	}
+	gotStamp := false
+	for _, e := range env {
+		pair := e.(map[string]interface{})
+		if pair["name"] == "GOTHIC_ASSETS_VERSION" {
+			gotStamp = true
+			if v, ok := pair["value"].(string); !ok || v == "" {
+				t.Errorf("GOTHIC_ASSETS_VERSION env = %v, want the non-empty build stamp", pair["value"])
+			}
+		}
+	}
+	if !gotStamp {
+		t.Error("container env missing GOTHIC_ASSETS_VERSION (every GCP deploy stamps its /public/* asset URLs)")
 	}
 	gotVar := false
 	for _, e := range env {
@@ -164,9 +180,10 @@ func TestGcpCDNProfileGeneratesBucket(t *testing.T) {
 // TestGcpCDNProfileGeneratesEdgeStack verifies the CDN profile's edge: the
 // serverless NEG fronting the service, the CDN-enabled backend, the url map,
 // the managed certificate for the stage domain, the HTTPS proxy, the reserved
-// IP and the forwarding rule, plus the least-privilege identity pair (the app
-// service account reading only its own bucket; the LB's service agent as the
-// sole invoker). No Cloud Run domain mapping and no allUsers may appear.
+// IP and the forwarding rule, plus the least-privilege app service account
+// reading only its own bucket (the allUsers invoker is the WHO gate that lets
+// the load balancer invoke; the ingress annotation is the WHERE gate). No
+// Cloud Run domain mapping may appear.
 func TestGcpCDNProfileGeneratesEdgeStack(t *testing.T) {
 	g := NewGenerator()
 	workDir := t.TempDir()
@@ -209,19 +226,27 @@ func TestGcpCDNProfileGeneratesEdgeStack(t *testing.T) {
 	if got, ok := policy["signed_url_cache_max_age_sec"]; !ok || got != float64(0) {
 		t.Errorf("cdn_policy.signed_url_cache_max_age_sec = %v, want the explicit 0 (the provider requires one of it or cache_key_policy)", got)
 	}
-	// The certificate is issued for the stage's domain value.
+	if backend["load_balancing_scheme"] != "EXTERNAL_MANAGED" {
+		t.Errorf("backend load_balancing_scheme = %v, want EXTERNAL_MANAGED", backend["load_balancing_scheme"])
+	}
+	frule := res["google_compute_global_forwarding_rule"].(map[string]any)["main"].(map[string]any)
+	if frule["load_balancing_scheme"] != "EXTERNAL_MANAGED" {
+		t.Errorf("forwarding rule load_balancing_scheme = %v, want EXTERNAL_MANAGED", frule["load_balancing_scheme"])
+	}
+	// The certificate is issued for the stage's domain value. Its name is
+	// keyed on that domain (so a domain change issues a new certificate) and
+	// it is created before destroyed (the proxy references the old one until
+	// its own update lands).
 	cert := res["google_compute_managed_ssl_certificate"].(map[string]any)["main"].(map[string]any)
+	if !strings.Contains(cert["name"].(string), "sha256(local.custom_domain)") {
+		t.Errorf("managed cert name = %v, want the domain-keyed name", cert["name"])
+	}
+	if got := cert["lifecycle"].(map[string]any)["create_before_destroy"]; got != true {
+		t.Errorf("managed cert create_before_destroy = %v, want true (the proxy keeps referencing the old cert until its update)", got)
+	}
 	domains := cert["managed"].(map[string]any)["domains"].([]interface{})
 	if len(domains) != 1 || domains[0] != "${local.custom_domain}" {
 		t.Errorf("managed cert domains = %v, want the local.custom_domain reference", domains)
-	}
-	// The LB's service agent is the only invoker.
-	iam := res["google_cloud_run_service_iam_member"].(map[string]any)
-	if _, ok := iam["public"]; ok {
-		t.Error("CDN profile must not grant allUsers invoker")
-	}
-	if got := iam["lb_invoker"].(map[string]any)["member"]; got != "serviceAccount:service-${data.google_project.project.number}@serverless-rosa-proxy.iam.gserviceaccount.com" {
-		t.Errorf("invoker member = %v, want the LB service agent with the serviceAccount: prefix", got)
 	}
 	// The app runs as its own least-privilege service account; the account_id
 	// derivation must respect the GCP 30-char cap for long service names.
@@ -235,6 +260,20 @@ func TestGcpCDNProfileGeneratesEdgeStack(t *testing.T) {
 	if got := gcpServiceAccountID("short-svc"); got != "short-svc-app" {
 		t.Errorf("gcpServiceAccountID(short) = %q, want the plain name plus -app", got)
 	}
+	// The service refuses public traffic on run.app: the ingress annotation
+	// is the WHERE gate (Google's current LB + Cloud Run recommendation),
+	// while the allUsers invoker is the WHO gate that lets the LB invoke.
+	svcMeta := res["google_cloud_run_service"].(map[string]any)["main"].(map[string]any)["metadata"].(map[string]any)
+	if got := svcMeta["annotations"].(map[string]any)["run.googleapis.com/ingress"]; got != "internal-and-cloud-load-balancing" {
+		t.Errorf("service ingress = %v, want internal-and-cloud-load-balancing", got)
+	}
+	member := res["google_cloud_run_service_iam_member"].(map[string]any)["public"].(map[string]any)
+	if got := member["member"]; got != "allUsers" {
+		t.Errorf("CDN invoker member = %v, want allUsers (NEG requests carry no caller identity)", got)
+	}
+	if got := member["role"]; got != "roles/run.invoker" {
+		t.Errorf("CDN invoker role = %v, want roles/run.invoker", got)
+	}
 	// No Cloud Run domain mapping exists on the CDN profile: the domain lives
 	// on the certificate, and DNS points at the reserved IP.
 	if _, ok := res["google_cloud_run_domain_mapping"]; ok {
@@ -246,16 +285,21 @@ func TestGcpCDNProfileGeneratesEdgeStack(t *testing.T) {
 		t.Error("gothic_domain_outputs.tf.json must be absent on the CDN profile")
 	}
 
-	// The data source carrying the project number exists.
-	data := doc["data"].(map[string]any)
-	if _, ok := data["google_project"].(map[string]any)["project"]; !ok {
-		t.Error("CDN profile stack missing the google_project data source")
+	// The managed-zone data source is absent here (CDN profile + no DNSZone).
+	data, hasData := doc["data"].(map[string]any)
+	if hasData {
+		if _, ok := data["google_dns_managed_zone"]; ok {
+			t.Error("CDN profile without DNSZone must not consult the DNS zone")
+		}
+		if _, ok := data["google_project"]; ok {
+			t.Error("the google_project data source has no consumer in the CDN stack")
+		}
 	}
 
 	// The CDN outputs carry the reserved IP and the url map to invalidate.
 	out := readJSONFile(t, filepath.Join(workDir, "gothic_cdn_outputs.tf.json"))
 	outputs := out["output"].(map[string]any)
-	for _, name := range []string{"lb_ip", "cdn_url_map_name"} {
+	for _, name := range []string{"lb_ip", "cdn_url_map_name", "ssl_certificate_name"} {
 		if _, ok := outputs[name]; !ok {
 			t.Errorf("gothic_cdn_outputs.tf.json missing output %s", name)
 		}
@@ -407,12 +451,17 @@ func TestGcpDNSZoneWritesRecordSets(t *testing.T) {
 	if cname["name"] != "${local.custom_domain}." {
 		t.Errorf("basic_sub_cname name = %v, want ${local.custom_domain}.", cname["name"])
 	}
-	if got := cname["rrdatas"]; !equalStrings(got, []string{"ghs.googlehosted.com."}) {
-		t.Errorf("basic_sub_cname rrdatas = %v, want [ghs.googlehosted.com.]", got)
+	wantCnameExpr := `${[for r in one(google_cloud_run_domain_mapping.main[*].status[0].resource_records) : r.rrdata if r.type == "CNAME"]}`
+	if got := cname["rrdatas"]; got != wantCnameExpr {
+		t.Errorf("basic_sub_cname rrdatas = %v, want the mapping status CNAME expression", got)
 	}
 	apexA := records["basic_apex_a"].(map[string]any)
 	if apexA["type"] != "A" {
 		t.Errorf("basic_apex_a type = %v, want A", apexA["type"])
+	}
+	wantApexExpr := `${[for r in one(google_cloud_run_domain_mapping.main[*].status[0].resource_records) : r.rrdata if r.type == "A"]}`
+	if got := apexA["rrdatas"]; got != wantApexExpr {
+		t.Errorf("basic_apex_a rrdatas = %v, want the mapping status A expression", got)
 	}
 	want := "${\"${local.custom_domain}.\" == data.google_dns_managed_zone.user_zone.dns_name ? 1 : 0}"
 	if apexA["count"] != want {

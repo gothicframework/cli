@@ -56,6 +56,11 @@ type TfGenParams struct {
 	StateBucket   string
 	LockTable     string
 	EnvVars       map[string]config.EnvValue
+	// AssetsVersion is the build-unique value the GCP deploy stamps onto
+	// /public/* asset URLs (the layout link and the page-wasm bootstrap fetch
+	// append it as ?v=; the runtime sanitizes before use). Empty on targets
+	// that do not stamp (AWS, Binary, dev): those keep their plain URLs.
+	AssetsVersion string
 	// The custom-domain fields are source-aware EnvValues (raw / SSM / Secrets
 	// Manager), resolved into locals by writeEnvResolved exactly like EnvVars. A nil
 	// pointer means the stage did not declare that field.

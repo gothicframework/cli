@@ -22,7 +22,9 @@ import (
 //     the backend (the app's Cache-Control headers drive the edge), the
 //     Google-managed certificate issued for the stage domain (DNS points at
 //     the reserved IP), a private GCS bucket the app streams /public/* from,
-//     and only the load balancer's service agent allowed to invoke the app.
+//     the allUsers invoker letting the load balancer invoke the app, and the
+//     service locked to the LB path by its ingress setting (the run.app URL
+//     refuses everything).
 //
 // Everything the config object carries for GCP is materialized here:
 //   - params.EnvVars  → the container's environment (on top of GOTHIC_PROVIDER)
@@ -42,16 +44,30 @@ import (
 // Memory, timeout, and concurrency use Cloud Run's service defaults; the
 // container maps HTTP port 8080 (the Cloud Run $PORT contract).
 func GcpResources(params TfGenParams) map[string]interface{} {
+	service := map[string]interface{}{
+		"name":     "${var.service_name}",
+		"location": "${var.region}",
+		"template": map[string]interface{}{
+			"spec": gcpServiceSpec(params),
+		},
+	}
+	if params.Serving == config.GCPCDNWithLoadBalancer {
+		// Only the load balancer may reach the service: the ingress setting
+		// refuses public traffic on the run.app URL while accepting the
+		// LB-routed requests (Google's current recommendation for the LB +
+		// Cloud Run integration). IAM is a separate gate: the allUsers
+		// invoker below grants anonymous CALLERS, and this annotation is
+		// what locks the service to the LB path.
+		service["metadata"] = map[string]interface{}{
+			"annotations": map[string]interface{}{
+				"run.googleapis.com/ingress": "internal-and-cloud-load-balancing",
+			},
+		}
+	}
 	resources := map[string]interface{}{
 		// Cloud Run service — the main compute on every profile.
 		"google_cloud_run_service": map[string]interface{}{
-			"main": map[string]interface{}{
-				"name":     "${var.service_name}",
-				"location": "${var.region}",
-				"template": map[string]interface{}{
-					"spec": gcpServiceSpec(params),
-				},
-			},
+			"main": service,
 		},
 	}
 	if params.Serving == config.GCPCDNWithLoadBalancer {
@@ -194,6 +210,19 @@ func gcpServiceAccountID(serviceName string) string {
 // the Google-managed certificate is issued for it, so no Cloud Run domain
 // mapping exists in this profile.
 func addGcpCdnStack(resources map[string]interface{}, params TfGenParams) {
+	// The invoker grant: serverless NEG requests arrive at the service with
+	// no caller identity, so the allUsers invoker is what lets the load
+	// balancer invoke the app at all (without it the LB path answers 403).
+	// The public surface is still locked down by the service's ingress
+	// annotation: only LB-routed traffic is accepted.
+	resources["google_cloud_run_service_iam_member"] = map[string]interface{}{
+		"public": map[string]interface{}{
+			"service":  "${google_cloud_run_service.main.name}",
+			"location": "${var.region}",
+			"role":     "roles/run.invoker",
+			"member":   "allUsers",
+		},
+	}
 	// GCS bucket for the synced /public/* assets. It stays private: the
 	// deploy writes objects with its own deploy-time credentials, and the only
 	// reader is the app service account that streams them on /public/*.
@@ -220,19 +249,9 @@ func addGcpCdnStack(resources map[string]interface{}, params TfGenParams) {
 			"member": "serviceAccount:${google_service_account.app.email}",
 		},
 	}
-	// Only the load balancer's service agent may invoke the service: no
-	// anonymous traffic reaches the app through the run.app URL in this
-	// profile; everything arrives through the edge. The IAM member carries
-	// the serviceAccount: prefix (the form the provider's member validation
-	// accepts for the Cloud Run service agent).
-	resources["google_cloud_run_service_iam_member"] = map[string]interface{}{
-		"lb_invoker": map[string]interface{}{
-			"service":  "${google_cloud_run_service.main.name}",
-			"location": "${var.region}",
-			"role":     "roles/run.invoker",
-			"member":   "serviceAccount:service-${data.google_project.project.number}@serverless-rosa-proxy.iam.gserviceaccount.com",
-		},
-	}
+	// Public access is refused by the service's ingress setting (internal
+	// and Cloud Load Balancing): no anonymous traffic reaches the app through
+	// the run.app URL in this profile; everything arrives through the edge.
 	// Serverless NEG: the LB's backend group pointing at the Cloud Run service.
 	resources["google_compute_region_network_endpoint_group"] = map[string]interface{}{
 		"neg": map[string]interface{}{
@@ -246,14 +265,18 @@ func addGcpCdnStack(resources map[string]interface{}, params TfGenParams) {
 	}
 	// Global backend service with the CDN enabled; the origin (the app)
 	// dictates what the edge caches through its Cache-Control headers.
+	// The scheme must be EXTERNAL_MANAGED on both the backend service and the
+	// forwarding rule: it is the scheme of the global external ALB that fronts
+	// the serverless NEG, and the whole proxy chain must agree on it.
 	// signed_url_cache_max_age_sec is declared explicitly (0, the default):
 	// the provider requires one of it or cache_key_policy when cdn_policy
 	// is present, and signed URLs are not in use here.
 	resources["google_compute_backend_service"] = map[string]interface{}{
 		"main": map[string]interface{}{
-			"name":      "${var.service_name}-backend",
-			"protocol":  "HTTPS",
+			"name":       "${var.service_name}-backend",
+			"protocol":   "HTTPS",
 			"enable_cdn": true,
+			"load_balancing_scheme": "EXTERNAL_MANAGED",
 			"cdn_policy": map[string]interface{}{
 				"cache_mode":                   "USE_ORIGIN_HEADERS",
 				"signed_url_cache_max_age_sec": 0,
@@ -267,22 +290,33 @@ func addGcpCdnStack(resources map[string]interface{}, params TfGenParams) {
 	}
 	resources["google_compute_url_map"] = map[string]interface{}{
 		"main": map[string]interface{}{
-			"name":           "${var.service_name}-url-map",
+			"name":            "${var.service_name}-url-map",
 			"default_service": "${google_compute_backend_service.main.id}",
 		},
 	}
 	resources["google_compute_managed_ssl_certificate"] = map[string]interface{}{
 		"main": map[string]interface{}{
-			"name": "${var.service_name}-cert",
+			// The name is keyed on the stage domain: changing the domain
+			// issues a NEW certificate under a new name instead of reusing
+			// the old one's name (a create-before-destroy replacement with
+			// an identical name collides with the still-live old object).
+			"name": "${var.service_name}-cert-${substr(sha256(local.custom_domain), 0, 8)}",
 			"managed": map[string]interface{}{
 				"domains": []interface{}{"${local.custom_domain}"},
+			},
+			// Create the new certificate BEFORE destroying the old one: the
+			// HTTPS proxy keeps referencing the old certificate until its
+			// own update to the new certificate lands, and a plain
+			// delete-then-create fails with resourceInUseByAnotherResource.
+			"lifecycle": map[string]interface{}{
+				"create_before_destroy": true,
 			},
 		},
 	}
 	resources["google_compute_target_https_proxy"] = map[string]interface{}{
 		"main": map[string]interface{}{
-			"name":            "${var.service_name}-https-proxy",
-			"url_map":         "${google_compute_url_map.main.id}",
+			"name":             "${var.service_name}-https-proxy",
+			"url_map":          "${google_compute_url_map.main.id}",
 			"ssl_certificates": []interface{}{"${google_compute_managed_ssl_certificate.main.id}"},
 		},
 	}
@@ -294,6 +328,7 @@ func addGcpCdnStack(resources map[string]interface{}, params TfGenParams) {
 	resources["google_compute_global_forwarding_rule"] = map[string]interface{}{
 		"main": map[string]interface{}{
 			"name":        "${var.service_name}-fr",
+			"load_balancing_scheme": "EXTERNAL_MANAGED",
 			"target":      "${google_compute_target_https_proxy.main.id}",
 			"ip_address":  "${google_compute_global_address.lb_ip.id}",
 			"ip_protocol": "TCP",
@@ -337,16 +372,20 @@ func addGcpDNSRecordSets(resources map[string]interface{}, params TfGenParams) {
 	}
 	apexCount := `${"${local.custom_domain}." == data.google_dns_managed_zone.user_zone.dns_name ? 1 : 0}`
 	subCount := `${"${local.custom_domain}." != data.google_dns_managed_zone.user_zone.dns_name ? 1 : 0}`
+	// Every record value mirrors the mapping's own status.resource_records:
+	// Google dictates the exact set per domain shape (for apex domains four A
+	// and four AAAA addresses that rotate over time, for subdomains the CNAME
+	// target), so hardcoding a snapshot would leave the certificate validation
+	// waiting forever on records that no longer match.
 	resources["google_dns_record_set"] = map[string]interface{}{
-		// Zone apex: Cloud Run's well-known apex load-balancer addresses
-		// (what the domain mapping would otherwise ask the user to create).
+		// Zone apex: the mapping's A records, read straight from its status.
 		"basic_apex_a": map[string]interface{}{
 			"count":        apexCount,
 			"name":         "${local.custom_domain}.",
 			"managed_zone": "${var.gcp_dns_zone}",
 			"type":         "A",
 			"ttl":          300,
-			"rrdatas":      []interface{}{"216.239.32.21", "216.239.34.21", "216.239.36.21"},
+			"rrdatas":      `${[for r in one(google_cloud_run_domain_mapping.main[*].status[0].resource_records) : r.rrdata if r.type == "A"]}`,
 		},
 		"basic_apex_aaaa": map[string]interface{}{
 			"count":        apexCount,
@@ -354,16 +393,16 @@ func addGcpDNSRecordSets(resources map[string]interface{}, params TfGenParams) {
 			"managed_zone": "${var.gcp_dns_zone}",
 			"type":         "AAAA",
 			"ttl":          300,
-			"rrdatas":      []interface{}{"2001:4860:4802:32::78", "2001:4860:4802:34::78", "2001:4860:4802:36::78"},
+			"rrdatas":      `${[for r in one(google_cloud_run_domain_mapping.main[*].status[0].resource_records) : r.rrdata if r.type == "AAAA"]}`,
 		},
-		// Subdomain: the standard Google-hosted CNAME.
+		// Subdomain: the mapping's CNAME target, read straight from its status.
 		"basic_sub_cname": map[string]interface{}{
 			"count":        subCount,
 			"name":         "${local.custom_domain}.",
 			"managed_zone": "${var.gcp_dns_zone}",
 			"type":         "CNAME",
 			"ttl":          300,
-			"rrdatas":      []interface{}{"ghs.googlehosted.com."},
+			"rrdatas":      `${[for r in one(google_cloud_run_domain_mapping.main[*].status[0].resource_records) : r.rrdata if r.type == "CNAME"]}`,
 		},
 	}
 }
@@ -372,13 +411,21 @@ func addGcpDNSRecordSets(resources map[string]interface{}, params TfGenParams) {
 // through local.env_vars (raw values land here as plain strings; GCP rejects
 // SSM/Secrets Manager sources at resolution time), plus GOTHIC_PROVIDER
 // telling the runtime it's running on GCP. On the CDN profile the bucket name
-// rides as GOTHIC_ASSETS_BUCKET so the app streams /public/* from it.
+// rides as GOTHIC_ASSETS_BUCKET so the app streams /public/* from it. Every
+// GCP deploy stamps the build version so the layout and the page-wasm
+// bootstrap append it as ?v= to /public/* asset URLs.
 func gcpEnvList(params TfGenParams) []interface{} {
 	env := []interface{}{
 		map[string]interface{}{
 			"name":  "GOTHIC_PROVIDER",
 			"value": "GCP",
 		},
+	}
+	if params.AssetsVersion != "" {
+		env = append(env, map[string]interface{}{
+			"name":  "GOTHIC_ASSETS_VERSION",
+			"value": params.AssetsVersion,
+		})
 	}
 	keys := make([]string, 0, len(params.EnvVars))
 	for k := range params.EnvVars {
@@ -400,23 +447,14 @@ func gcpEnvList(params TfGenParams) []interface{} {
 	return env
 }
 
-// GcpDataSources returns the data sources the stack needs. The project data
-// source (CDN profile) carries the project NUMBER, which builds the load
-// balancer's service agent (the only identity allowed to invoke the app). The
-// managed-zone data source (basic profile + declared DNSZone + CustomDomain)
-// resolves the zone's dns_name so the generated record sets can tell a zone
-// apex from a subdomain; it depends only on vars, so its values are known at
-// plan time. The CDN profile's record is always the LB IP's A record, so it
-// never consults the zone.
+// GcpDataSources returns the data sources the stack needs. The managed-zone
+// data source (basic profile + declared DNSZone + CustomDomain) resolves the
+// zone's dns_name so the generated record sets can tell a zone apex from a
+// subdomain; it depends only on vars, so its values are known at plan time.
+// The CDN profile's record is always the LB IP's A record, so it never
+// consults the zone.
 func GcpDataSources(params TfGenParams) map[string]interface{} {
 	data := map[string]interface{}{}
-	if params.Serving == config.GCPCDNWithLoadBalancer {
-		data["google_project"] = map[string]interface{}{
-			"project": map[string]interface{}{
-				"project_id": "${var.project}",
-			},
-		}
-	}
 	if params.GcpDNSZone != "" && params.CustomDomain != nil && params.Serving == config.GCPCloudRunBasic {
 		data["google_dns_managed_zone"] = map[string]interface{}{
 			"user_zone": map[string]interface{}{
@@ -521,6 +559,12 @@ func WriteGcpCdnOutputs(workDir string, hasCdn bool) error {
 			// The url map the deploy invalidates after every asset sync.
 			"cdn_url_map_name": map[string]any{
 				"value": "${google_compute_url_map.main.name}",
+			},
+			// The managed certificate the deploy waits on after apply: its
+			// issuance is asynchronous, and the edge serves HTTPS only once
+			// the certificate is ACTIVE.
+			"ssl_certificate_name": map[string]any{
+				"value": "${google_compute_managed_ssl_certificate.main.name}",
 			},
 		},
 	})
