@@ -42,7 +42,7 @@ The full design rationale behind the bet lives in the `gothic-philosophy` skill;
 ### Append-only enums
 
 - `StaticFilesMode`: `CDN(0)`, `DISK(1)`, `EMBEDDED(2)`. **Never reorder or renumber**; ordinals are baked into projects' compiled configs and the CLI keys off them. Never rename existing identifiers (a legacy-name alias may be kept in the parser for not-yet-updated sources).
-- `ConfigType`: `{ISR, STATIC, DYNAMIC}`; `HttpMethod`: `{GET, POST, PUT, PATCH, DELETE}`. `DefaultConfig` = STATIC+GET; `DefaultApiConfig` = DYNAMIC+GET.
+- `ConfigType`: `{UNSET, ISR, STATIC, DYNAMIC}` (`UNSET` is the zero value; registration rejects it, so every route must set `Type`); `HttpMethod`: `{GET, POST, PUT, PATCH, DELETE}`. `DefaultConfig` = STATIC+GET; `DefaultApiConfig` = DYNAMIC+GET.
 
 ### Generated files: never hand-edited
 
