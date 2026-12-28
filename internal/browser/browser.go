@@ -1,13 +1,16 @@
 // Package browser wraps the go-rod automation library into the small surface
-// the CLI dev session needs: one managed browser process, one long-lived tab,
-// an origin allowlist, and a small set of scripted action primitives.
+// the CLI dev session needs: one managed browser process, one isolated page
+// per named session, an origin allowlist, and a small set of scripted action
+// primitives.
 //
 // The browser is launched through rod's leakless wrapper (github.com/ysmood/
 // leakless): a watcher process babysits the child, so when the CLI dies
 // without running its cleanup, leakless reaps the browser anyway — no Chrome
-// process is ever left behind. Every call routes through the same kept-alive
-// page; the browser is closed after an idle period and relaunched
-// transparently on the next use.
+// process is ever left behind. Each named page session gets its own tab inside
+// its own incognito browser context (cookies, storage, viewport and console
+// isolated from the other sessions), while the browser process itself is
+// shared. The browser closes after an idle period and relaunches transparently
+// on the next use; session pages are recreated lazily on their next call.
 //
 // An origin allowlist guards every navigation: only loopback hosts on the
 // configured dev-server ports may be opened; anything else is refused before
@@ -25,6 +28,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -52,6 +57,40 @@ const (
 	// counts as settled.
 	SettleQuiet = 200 * time.Millisecond
 )
+
+// DefaultSession is the session name the Manager's compatibility methods and
+// the visible dev browser page use. Named agent pages use their own labels.
+const DefaultSession = "main"
+
+// PageInfo describes one live named page session for the pages tool.
+type PageInfo struct {
+	Name      string `json:"name"`
+	URL       string `json:"url,omitempty"`
+	Recording bool   `json:"recording,omitempty"`
+}
+
+// NormalizePageName validates a page/session label. An empty label selects
+// the Manager's default session. Labels are short and URL-safe so they can
+// also name the per-session artifact directory.
+func NormalizePageName(name string) (string, error) {
+	n := strings.TrimSpace(name)
+	if n == "" {
+		return DefaultSession, nil
+	}
+	if len(n) > 64 {
+		return "", fmt.Errorf("invalid page label %q: at most 64 characters", n)
+	}
+	for _, r := range n {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.' || r == ':' {
+			continue
+		}
+		return "", fmt.Errorf("invalid page label %q: use letters, digits, '-', '_', '.', ':'", n)
+	}
+	if n == "." || n == ".." {
+		return "", fmt.Errorf("invalid page label %q", n)
+	}
+	return n, nil
+}
 
 // Options configures a Manager. Callers use NewOptions to get the
 // production defaults (headless on, download off).
@@ -93,10 +132,10 @@ func NewOptions() Options {
 	return Options{Headless: true}
 }
 
-// Manager owns the managed browser lifecycle: launch, the single kept-alive
-// tab, the idle close, and shutdown. It is safe for concurrent use; all calls
-// serialize on one mutex so scripted actions from concurrent clients run in
-// order.
+// Manager owns the managed browser lifecycle: one browser process shared by
+// independently locked named page sessions, the idle close, and shutdown.
+// Operations on different sessions run in parallel; operations on the same
+// session serialize on that session's mutex.
 type Manager struct {
 	opts Options
 	// sessionCtx is the dev session context: cancelling it marks in-flight
@@ -108,18 +147,35 @@ type Manager struct {
 
 	mu         sync.Mutex
 	browser    *rod.Browser
-	page       *rod.Page
 	uiLauncher *launcher.Launcher
-	launchOpts Options // the options the running browser was launched with
+	launchOpts Options
+	sessions   map[string]*pageSession
 	idleTimer  *time.Timer
 	closed     bool
+	generation uint64
+	homeURL    string
+}
+
+// pageSession is one named agent page: its own isolated tab/context plus the
+// state that belongs to that page (viewport pin, console ring, active take).
+type pageSession struct {
+	m         *Manager
+	key       string
+	isDefault bool
+
+	mu         sync.Mutex
+	page       *rod.Page
+	context    *rod.Browser // incognito context owner for non-default sessions
+	generation uint64       // browser generation the page belongs to
+	lastURL    string
 
 	// pinned is the device-metrics override SetViewport armed on the page
 	// (nil = the browser's own window size). It outlives navigations and is
 	// re-applied on every relaunch; ClearViewport lifts it; a manual window
-	// resize by the maintainer lifts it too (see pinWatch). frameOverhead is
-	// the launch-time window-frame cost (outer minus content), measured while
-	// no override is armed, so a pin can size the outer window exactly.
+	// resize by the maintainer lifts it too on the default session (see
+	// pinWatch). frameOverhead is the launch-time window-frame cost (outer
+	// minus content), measured while no override is armed, so a pin can size
+	// the outer window exactly.
 	pinned         *proto.EmulationSetDeviceMetricsOverride
 	pinnedEmulates bool
 	pinWatchStop   chan struct{}
@@ -131,6 +187,16 @@ type Manager struct {
 	console   []ConsoleEntry
 }
 
+// Session is a handle to one named page session. Its methods are safe for
+// concurrent use; calls on the same Session serialize, calls on different
+// Sessions run in parallel.
+type Session struct {
+	ps *pageSession
+}
+
+// Name returns the session's page label.
+func (s *Session) Name() string { return s.ps.key }
+
 // New creates a Manager hung off sessionCtx. Nothing is launched here; the
 // first Open, Act, or EnsureStarted call launches.
 func New(sessionCtx context.Context, opts Options) *Manager {
@@ -138,6 +204,7 @@ func New(sessionCtx context.Context, opts Options) *Manager {
 		opts:       opts,
 		sessionCtx: sessionCtx,
 		allowed:    map[string]bool{},
+		sessions:   map[string]*pageSession{},
 	}
 }
 
@@ -187,87 +254,117 @@ func (m *Manager) checkURL(rawURL string) error {
 	return nil
 }
 
-// Open navigates the kept-alive tab to rawURL, launching the browser first if
-// needed. The allowlist gates the URL before anything is launched.
-func (m *Manager) Open(rawURL string) error {
-	if err := m.checkURL(rawURL); err != nil {
-		return err
+// Page returns the named session handle, creating its state lazily. The
+// label is validated; an empty label selects DefaultSession.
+func (m *Manager) Page(name string) (*Session, error) {
+	key, err := NormalizePageName(name)
+	if err != nil {
+		return nil, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	page, err := m.pageLocked()
-	if err != nil {
-		return err
+	if m.sessions == nil {
+		m.sessions = map[string]*pageSession{}
 	}
-	if err := m.gotoLocked(page, rawURL); err != nil {
-		return err
+	ps := m.sessions[key]
+	if ps == nil {
+		ps = &pageSession{m: m, key: key, isDefault: key == DefaultSession}
+		m.sessions[key] = ps
 	}
-	m.armIdleLocked()
-	return nil
+	return &Session{ps: ps}, nil
 }
 
-// gotoLocked navigates and waits for the page to settle, bounded by the
-// step-timeout context so a page that never settles cannot hang a caller.
-func (m *Manager) gotoLocked(page *rod.Page, rawURL string) error {
-	budget := m.stepTimeout()
-	ctx, cancel := context.WithTimeout(m.sessionCtx, budget)
-	defer cancel()
-	p := page.Context(ctx)
-	if err := p.Navigate(rawURL); err != nil {
-		return fmt.Errorf("navigate to %s: %w", rawURL, err)
+// defaultPage returns the Manager's default session handle.
+func (m *Manager) defaultPage() *Session {
+	s, _ := m.Page(DefaultSession)
+	return s
+}
+
+// Pages lists the named sessions that currently have an open page.
+func (m *Manager) Pages() []PageInfo {
+	m.mu.Lock()
+	all := make([]*pageSession, 0, len(m.sessions))
+	for _, ps := range m.sessions {
+		all = append(all, ps)
 	}
-	// WaitStable waits for load plus a quiet window; the context above is the
-	// hard bound if the page never settles.
-	if err := p.WaitStable(SettleQuiet); err != nil {
-		if ctx.Err() != nil {
-			return fmt.Errorf("navigate to %s timed out after %s", rawURL, budget)
+	m.mu.Unlock()
+	sort.Slice(all, func(i, j int) bool { return all[i].key < all[j].key })
+	out := make([]PageInfo, 0, len(all))
+	for _, ps := range all {
+		ps.mu.Lock()
+		if ps.page == nil || ps.generation != ps.m.currentGeneration() {
+			ps.mu.Unlock()
+			continue
 		}
-		return fmt.Errorf("wait for %s to settle: %w", rawURL, err)
+		info := PageInfo{Name: ps.key, URL: ps.lastURL}
+		ps.mu.Unlock()
+		info.Recording = activeTakeFor(ps) != nil
+		out = append(out, info)
 	}
+	return out
+}
+
+// ClosePage closes one named session's page/context and forgets it. Other
+// pages stay alive. A missing page is an error.
+func (m *Manager) ClosePage(name string) error {
+	key, err := NormalizePageName(name)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	ps := m.sessions[key]
+	m.mu.Unlock()
+	if ps == nil {
+		return fmt.Errorf("no such page %q", key)
+	}
+	ps.mu.Lock()
+	if take := activeTakeFor(ps); take != nil {
+		take.shutdown(stopRequest{reason: endReasonStopped}, 5*time.Second)
+	}
+	ps.stopPinWatcherLocked()
+	ps.closePageLocked()
+	ps.mu.Unlock()
+	m.mu.Lock()
+	if m.sessions[key] == ps {
+		delete(m.sessions, key)
+	}
+	m.mu.Unlock()
 	return nil
 }
 
-// stepTimeout returns the configured per-step budget.
-func (m *Manager) stepTimeout() time.Duration {
-	if m.opts.StepTimeout > 0 {
-		return m.opts.StepTimeout
-	}
-	return DefaultStepTimeout
+// currentGeneration reads the browser generation under the manager lock.
+func (m *Manager) currentGeneration() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.generation
 }
 
-// idleAfter returns the configured idle budget.
-func (m *Manager) idleAfter() time.Duration {
-	if m.opts.IdleAfter > 0 {
-		return m.opts.IdleAfter
-	}
-	return DefaultIdleAfter
+// isClosed reports whether the manager is closed.
+func (m *Manager) isClosed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.closed
 }
 
-// pageLocked returns the running page, launching the browser (and tab) if
-// needed. Callers hold m.mu. A previously failed launch leaves the fields
-// nil, so this retries cleanly — unless the manager itself was closed by a
-// previous shutdown, which is terminal.
-func (m *Manager) pageLocked() (*rod.Page, error) {
+// isHeadless reports the current browser mode under the manager lock.
+func (m *Manager) isHeadless() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.opts.Headless
+}
+
+// ensureBrowserLocked launches the shared browser process if it is not up.
+// Callers hold m.mu.
+func (m *Manager) ensureBrowserLocked() error {
 	if m.closed {
-		return nil, fmt.Errorf("browser manager is closed")
+		return fmt.Errorf("browser manager is closed")
 	}
-	if m.page != nil {
-		return m.page, nil
+	if m.browser != nil {
+		return nil
 	}
-	page, err := m.launchLocked()
-	if err != nil {
-		return nil, err
-	}
-	m.page = page
-	return page, nil
-}
-
-// launchLocked starts the browser process, connects rod to it, and opens the
-// single tab that every later call reuses. Callers hold m.mu.
-func (m *Manager) launchLocked() (*rod.Page, error) {
 	bin, err := m.resolveBin()
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	userDataDir := m.opts.UserDataDir
@@ -277,7 +374,7 @@ func (m *Manager) launchLocked() (*rod.Page, error) {
 	// Ensure the profile dir exists before Chrome maps it: Chrome fails to
 	// start when its profile directory is inside a missing parent.
 	if err := os.MkdirAll(userDataDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create browser profile dir %s: %w", userDataDir, err)
+		return fmt.Errorf("create browser profile dir %s: %w", userDataDir, err)
 	}
 
 	l := launcher.New().
@@ -288,74 +385,20 @@ func (m *Manager) launchLocked() (*rod.Page, error) {
 
 	controlURL, err := l.Launch()
 	if err != nil {
-		return nil, fmt.Errorf("launch managed browser: %w", err)
+		return fmt.Errorf("launch managed browser: %w", err)
 	}
 
 	b := rod.New().ControlURL(controlURL).Context(m.sessionCtx)
 	if err := b.Connect(); err != nil {
 		l.Kill()
-		return nil, fmt.Errorf("connect to managed browser: %w", err)
+		return fmt.Errorf("connect to managed browser: %w", err)
 	}
-
-	page, err := b.Page(proto.TargetCreateTarget{})
-	if err != nil {
-		_ = b.Close()
-		l.Kill()
-		return nil, fmt.Errorf("open managed tab: %w", err)
-	}
-
-	// A pinned viewport survives relaunches: re-apply the agent's override to
-	// the fresh target so the pin holds across idle closes and headless
-	// toggles. Best effort — a CDP flake on re-apply must not take the whole
-	// browser down; the pin stays armed for the next relaunch.
-	if m.pinned != nil {
-		if m.pinnedEmulates {
-			// Same order as SetViewport: the relaunched headful window first
-			// gets its real size (honest feedback, no emulation armed), then
-			// the override re-arms on top of the matching content area.
-			if !m.opts.Headless {
-				_ = m.pinWindowTo(page, m.pinned.Width, m.pinned.Height)
-			}
-			_ = m.pinned.Call(page)
-		} else if !m.opts.Headless {
-			// Window pin: the relaunched window goes back to the pinned
-			// real size; the emulation-free path keeps the app mirroring.
-			_ = m.pinWindowTo(page, m.pinned.Width, m.pinned.Height)
-		}
-		// And the maintainer keeps control of the relaunch too.
-		m.startPinWatchLocked()
-	} else {
-		// Measure the window-frame overhead (outer size minus the content
-		// area) on a clean, unpinned launch: once a device-metrics override
-		// is armed, innerHeight reports the EMULATED height, not the real
-		// content area, so a pin-time measurement can never converge. The
-		// overhead is what lets a later pin size the outer window exactly.
-		m.frameOverhead = measureFrameOverhead(page)
-		// The session's first window is the maintainer's working canvas:
-		// give it the whole screen (headful), no dead space anywhere.
-		if !m.opts.Headless {
-			if info, err := (proto.BrowserGetWindowForTarget{}).Call(page); err == nil {
-				_ = (proto.BrowserSetWindowBounds{
-					WindowID: info.WindowID,
-					Bounds:   &proto.BrowserBounds{WindowState: proto.BrowserWindowStateMaximized},
-				}).Call(page)
-				// The renderer can lag a fresh maximize (a Linux-Chrome
-				// native-window/layout desync); the page is still blank here,
-				// so the relayout kick and its reload cost nothing and the
-				// first paint already fills the screen.
-				time.Sleep(150 * time.Millisecond)
-				_ = forceRelayout(page)
-			}
-		}
-	}
-
-	// Retain the page's console errors/warnings for the audit and logs tools.
-	m.subscribeConsole(page)
 
 	m.browser = b
 	m.uiLauncher = l
 	m.launchOpts = m.opts
-	return page, nil
+	m.generation++
+	return nil
 }
 
 // resolveBin finds a browser executable: an explicit BinPath override, then
@@ -397,6 +440,203 @@ func browserDownloadDir() string {
 	return launcher.DefaultBrowserDir
 }
 
+// ensurePageLocked returns this session's live page, relaunching the browser
+// or recreating the page when its generation is stale. Callers hold ps.mu.
+func (ps *pageSession) ensurePageLocked(navigateHome bool) (*rod.Page, error) {
+	m := ps.m
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("browser manager is closed")
+	}
+	if ps.page != nil && ps.generation == m.generation && m.browser != nil {
+		page := ps.page
+		m.mu.Unlock()
+		return page, nil
+	}
+	// A relaunch invalidated the old page/context; forget the dead handles.
+	ps.stopPinWatcherLocked()
+	ps.page = nil
+	ps.context = nil
+	if err := m.ensureBrowserLocked(); err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
+	var page *rod.Page
+	var ctxBrowser *rod.Browser
+	var err error
+	if ps.isDefault {
+		page, err = m.browser.Page(proto.TargetCreateTarget{})
+	} else {
+		ctxBrowser, err = m.browser.Incognito()
+		if err == nil {
+			page, err = ctxBrowser.Page(proto.TargetCreateTarget{})
+			if err != nil {
+				_ = ctxBrowser.Close()
+				ctxBrowser = nil
+			}
+		}
+	}
+	if err != nil {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("open page %q: %w", ps.key, err)
+	}
+	ps.page = page
+	ps.context = ctxBrowser
+	ps.generation = m.generation
+	home := m.homeURL
+	headless := m.opts.Headless
+	m.mu.Unlock()
+
+	// A pinned viewport survives relaunches: re-apply the override to the
+	// fresh target. Window sizing is only used by the default session; agent
+	// pages always use a per-page device-metrics override so their geometry
+	// never moves the shared window.
+	if ps.pinned != nil {
+		if ps.pinnedEmulates || !ps.isDefault {
+			_ = ps.pinned.Call(page)
+		} else if !headless {
+			_ = pinWindowTo(page, ps.pinned.Width, ps.pinned.Height)
+		}
+		if !headless && ps.isDefault && !ps.pinnedEmulates {
+			ps.startPinWatchLocked()
+		}
+	} else if ps.isDefault {
+		// Measure the frame overhead on a clean, unpinned default page; the
+		// default session's headful window is the maintainer's canvas and is
+		// maximized so the first paint fills the screen.
+		ps.frameOverhead = measureFrameOverhead(page)
+		if !headless {
+			if info, err := (proto.BrowserGetWindowForTarget{}).Call(page); err == nil {
+				_ = (proto.BrowserSetWindowBounds{
+					WindowID: info.WindowID,
+					Bounds:   &proto.BrowserBounds{WindowState: proto.BrowserWindowStateMaximized},
+				}).Call(page)
+				// The renderer can lag a fresh maximize (a Linux-Chrome
+				// native-window/layout desync); the page is still blank here,
+				// so the relayout kick and its reload cost nothing and the
+				// first paint already fills the screen.
+				time.Sleep(150 * time.Millisecond)
+				_ = forceRelayout(page)
+			}
+		}
+	}
+
+	// Retain the page's console errors/warnings for the audit and logs tools.
+	ps.subscribeConsole(page)
+	ps.lastURL = ""
+
+	if navigateHome && home != "" && ps.lastURL == "" {
+		if err := ps.gotoLocked(page, home); err != nil {
+			return nil, err
+		}
+	}
+	return page, nil
+}
+
+// closePageLocked tears down this session's page/context only. Callers hold
+// ps.mu.
+func (ps *pageSession) closePageLocked() {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if ps.page != nil {
+		_ = ps.page.Context(ctx).Close()
+	}
+	if ps.context != nil {
+		_ = ps.context.Context(ctx).Close()
+	}
+	ps.page = nil
+	ps.context = nil
+	ps.lastURL = ""
+	ps.pinned = nil
+	ps.pinnedEmulates = false
+}
+
+// Open navigates the named page to rawURL, launching the browser first if
+// needed. The allowlist gates the URL before anything is launched.
+func (s *Session) Open(rawURL string) error {
+	ps := s.ps
+	if err := ps.m.checkURL(rawURL); err != nil {
+		return err
+	}
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	page, err := ps.ensurePageLocked(false)
+	if err != nil {
+		return err
+	}
+	if err := ps.gotoLocked(page, rawURL); err != nil {
+		return err
+	}
+	ps.noteHome(rawURL)
+	ps.m.armIdle()
+	return nil
+}
+
+// noteHome records the dev app's home URL for sessions created later. The
+// default session always tracks its latest open; a first Open anywhere seeds
+// an empty home.
+func (ps *pageSession) noteHome(rawURL string) {
+	m := ps.m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ps.isDefault || m.homeURL == "" {
+		m.homeURL = rawURL
+	}
+}
+
+// gotoLocked navigates and waits for the page to settle, bounded by the
+// step-timeout context so a page that never settles cannot hang a caller.
+// Callers hold ps.mu.
+func (ps *pageSession) gotoLocked(page *rod.Page, rawURL string) error {
+	m := ps.m
+	budget := m.stepTimeout()
+	ctx, cancel := context.WithTimeout(m.sessionCtx, budget)
+	defer cancel()
+	p := page.Context(ctx)
+	if err := p.Navigate(rawURL); err != nil {
+		return fmt.Errorf("navigate to %s: %w", rawURL, err)
+	}
+	// WaitStable waits for load plus a quiet window; the context above is the
+	// hard bound if the page never settles.
+	if err := p.WaitStable(SettleQuiet); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("navigate to %s timed out after %s", rawURL, budget)
+		}
+		return fmt.Errorf("wait for %s to settle: %w", rawURL, err)
+	}
+	ps.lastURL = rawURL
+	return nil
+}
+
+// Open navigates the default session to rawURL.
+func (m *Manager) Open(rawURL string) error {
+	return m.defaultPage().Open(rawURL)
+}
+
+// stepTimeout returns the configured per-step budget.
+func (m *Manager) stepTimeout() time.Duration {
+	if m.opts.StepTimeout > 0 {
+		return m.opts.StepTimeout
+	}
+	return DefaultStepTimeout
+}
+
+// idleAfter returns the configured idle budget.
+func (m *Manager) idleAfter() time.Duration {
+	if m.opts.IdleAfter > 0 {
+		return m.opts.IdleAfter
+	}
+	return DefaultIdleAfter
+}
+
+// armIdle pushes the browser-wide idle close forward.
+func (m *Manager) armIdle() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.armIdleLocked()
+}
+
 // armIdleLocked schedules the idle close. Callers hold m.mu.
 func (m *Manager) armIdleLocked() {
 	if m.idleTimer != nil {
@@ -406,22 +646,22 @@ func (m *Manager) armIdleLocked() {
 }
 
 // idleClose runs from the timer goroutine: it tears the browser down and
-// leaves the fields nil so the next call relaunches.
+// marks every session stale so the next call relaunches.
 func (m *Manager) idleClose() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// A Close (shutdown) or a fresh call in between wins over this stale fire.
-	if m.closed || m.page == nil {
+	if m.closed || m.browser == nil {
 		return
 	}
 	m.closeBrowserLocked()
 }
 
-// closeBrowserLocked tears down the tab and the browser process. Rod is
-// leakless, so even if a teardown step errors nothing is left running.
-// Callers hold m.mu. On return the fields are nil and a later call relaunches.
+// closeBrowserLocked tears down the browser process. Rod is leakless, so even
+// if a teardown step errors nothing is left running. Callers hold m.mu. The
+// browser and launcher fields become nil; session page handles turn stale via
+// the bumped generation and are recreated lazily.
 func (m *Manager) closeBrowserLocked() {
-	m.stopPinWatcherLocked()
 	if m.idleTimer != nil {
 		m.idleTimer.Stop()
 		m.idleTimer = nil
@@ -430,9 +670,6 @@ func (m *Manager) closeBrowserLocked() {
 	// cancelling when Close runs on the shutdown path.
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if m.page != nil {
-		_ = m.page.Context(ctx).Close()
-	}
 	if m.browser != nil {
 		if err := m.browser.Context(ctx).Close(); err != nil {
 			// The CDP connection may already be gone; make sure the process
@@ -442,13 +679,13 @@ func (m *Manager) closeBrowserLocked() {
 			}
 		}
 	}
-	m.page = nil
 	m.browser = nil
 	m.uiLauncher = nil
+	m.generation++
 }
 
 // Close tears the browser down and marks the manager unusable. Safe to call
-// more than once; concurrent calls serialize on the same mutex.
+// more than once; concurrent calls serialize on the manager mutex.
 func (m *Manager) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -459,53 +696,56 @@ func (m *Manager) Close() {
 	m.closeBrowserLocked()
 }
 
-// EnsureStarted launches the browser and tab without navigating anywhere.
+// EnsureStarted launches the browser and default page without navigating.
 // The dev command calls it at session start so the first tool call never
 // pays the launch latency.
 func (m *Manager) EnsureStarted() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	_, err := m.pageLocked()
+	s := m.defaultPage()
+	s.ps.mu.Lock()
+	defer s.ps.mu.Unlock()
+	_, err := s.ps.ensurePageLocked(false)
 	if err != nil {
 		return err
 	}
-	m.armIdleLocked()
+	m.armIdle()
 	return nil
 }
 
-// Running reports whether the browser is currently up.
+// Running reports whether the browser process is currently up.
 func (m *Manager) Running() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.page != nil
+	return m.browser != nil
 }
 
-// SetViewport pins the agent's configuration until ClearViewport or the
-// maintainer's own window resize (see pinWatch), with two mechanisms:
+// SetViewport pins the session's viewport configuration until ClearViewport
+// or, on the default headful session, the maintainer's own window resize:
 //
-//   - headful + non-mobile: the REAL WINDOW is resized until its real content
-//     area equals the requested pair — converging feedback, correct on any
-//     scale factor; no emulation geometry is involved, so the page IS the
-//     window and dead space is impossible.
-//   - headless or mobile: CDP's device-metrics override emulates the pair
-//     (headless has no window; mobile needs the DPR/UA simulation), and the
-//     headful mobile window is sized to host the canvas.
+//   - default headful desktop: the REAL WINDOW is resized until its real
+//     content area equals the requested pair — the window IS the page and
+//     dead space is impossible.
+//   - headless, mobile, or any non-default agent session: CDP's
+//     device-metrics override emulates the pair. Agent pages never resize the
+//     shared window, so one page's viewport cannot move another page.
 //
 // A non-positive height keeps the current pair; CDP emulation resets both
 // dimensions at once, so the pin resolves an explicit height.
-func (m *Manager) SetViewport(width, height int, mobile bool) error {
+func (s *Session) SetViewport(width, height int, mobile bool) error {
+	ps := s.ps
 	if width <= 0 {
 		return errors.New("set viewport: width must be a positive pixel count")
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	page, err := m.pageLocked()
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	page, err := ps.ensurePageLocked(false)
 	if err != nil {
 		return err
 	}
+	headless := ps.m.isHeadless()
+	windowPin := !headless && ps.isDefault && !mobile
 
-	// Headful desktop pin: the ONLY mechanism is a real window resize.
-	if !m.opts.Headless && !mobile {
+	// Default headful desktop pin: the ONLY mechanism is a real window resize.
+	if windowPin {
 		if height <= 0 {
 			inner, err := realDims(page)
 			if err != nil {
@@ -513,19 +753,20 @@ func (m *Manager) SetViewport(width, height int, mobile bool) error {
 			}
 			height = int(inner[1])
 		}
-		m.pinned = &proto.EmulationSetDeviceMetricsOverride{Width: width, Height: height}
-		m.pinnedEmulates = false
-		if err := m.pinWindowTo(page, width, height); err != nil {
-			m.pinned = nil
+		ps.pinned = &proto.EmulationSetDeviceMetricsOverride{Width: width, Height: height}
+		ps.pinnedEmulates = false
+		if err := pinWindowTo(page, width, height); err != nil {
+			ps.pinned = nil
 			return err
 		}
-		m.stopPinWatcherLocked()
-		m.startPinWatchLocked()
-		m.armIdleLocked()
+		ps.stopPinWatcherLocked()
+		ps.startPinWatchLocked()
+		ps.m.armIdle()
 		return nil
 	}
 
-	// Emulated pin (headless, or headful mobile): CDP device-metrics override.
+	// Emulated pin (headless, any agent session, or default headful mobile):
+	// CDP device-metrics override.
 	if height <= 0 {
 		dims, err := viewportDims(page)
 		if err != nil {
@@ -539,62 +780,68 @@ func (m *Manager) SetViewport(width, height int, mobile bool) error {
 		DeviceScaleFactor: 1,
 		Mobile:            mobile,
 	}
-	// Headful mobile: resize the REAL window FIRST, with no emulation armed —
-	// the feedback loop reads the honest content area and lands the window as
-	// close to (width, height) as the window manager allows (WMs enforce a
-	// minimum width, so a 390px canvas may leave a strip). Only then arm the
-	// override, and paint the webview background with the app's own body
-	// colour — the leftover strip then blends into the app instead of reading
-	// as a broken gray area.
-	if !m.opts.Headless {
-		m.frameOverhead = measureFrameOverhead(page)
-		if err := m.pinWindowTo(page, width, height); err != nil {
+	// Default headful mobile: resize the REAL window FIRST, with no
+	// emulation armed — the feedback loop reads the honest content area and
+	// lands the window as close to (width, height) as the window manager
+	// allows; then arm the override and blend the leftover strip.
+	if !headless && ps.isDefault {
+		ps.frameOverhead = measureFrameOverhead(page)
+		if err := pinWindowTo(page, width, height); err != nil {
 			return err
 		}
 	}
 	if err := ovr.Call(page); err != nil {
 		return fmt.Errorf("pin viewport %dx%d: %w", width, height, err)
 	}
-	m.pinned = &ovr
-	m.pinnedEmulates = true
-	if !m.opts.Headless {
-		m.matchWebviewBackground(page)
+	ps.pinned = &ovr
+	ps.pinnedEmulates = true
+	if !headless && ps.isDefault {
+		matchWebviewBackground(page)
+		ps.stopPinWatcherLocked()
+		ps.startPinWatchLocked()
 	}
-	// Restart the user-resize watcher with a fresh baseline, so the window
-	// moves it just made are not mistaken for the maintainer's hands.
-	m.stopPinWatcherLocked()
-	m.startPinWatchLocked()
-	m.armIdleLocked()
+	ps.m.armIdle()
 	return nil
 }
 
-// ClearViewport lifts a pinned override and returns the browser window to its
-// maximized state — the headful default. With no pin and no running page it is
-// a clean no-op; with a pin but no running page the pin is dropped so a later
-// launch starts unpinned.
-func (m *Manager) ClearViewport() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.stopPinWatcherLocked()
-	if m.page != nil {
+// SetViewport pins the default session's viewport.
+func (m *Manager) SetViewport(width, height int, mobile bool) error {
+	return m.defaultPage().SetViewport(width, height, mobile)
+}
+
+// ClearViewport lifts a pinned override. On the default headful session the
+// real window returns to maximized; on other sessions only that page's
+// emulation is cleared.
+func (s *Session) ClearViewport() error {
+	ps := s.ps
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ps.stopPinWatcherLocked()
+	if ps.page != nil && ps.generation == ps.m.currentGeneration() {
 		// SetViewport(nil) issues Emulation.clearDeviceMetricsOverride.
-		if err := m.page.SetViewport(nil); err != nil {
+		if err := ps.page.SetViewport(nil); err != nil {
 			return fmt.Errorf("clear viewport: %w", err)
 		}
 		// Headful default: the window goes back to maximized (its own real
 		// viewport), so manual resizing by the maintainer is live again.
-		if !m.opts.Headless {
-			if info, err := (proto.BrowserGetWindowForTarget{}).Call(m.page); err == nil {
+		if !ps.m.isHeadless() && ps.isDefault {
+			if info, err := (proto.BrowserGetWindowForTarget{}).Call(ps.page); err == nil {
 				_ = (proto.BrowserSetWindowBounds{
 					WindowID: info.WindowID,
 					Bounds:   &proto.BrowserBounds{WindowState: proto.BrowserWindowStateMaximized},
-				}).Call(m.page)
+				}).Call(ps.page)
 			}
 		}
-		m.armIdleLocked()
+		ps.m.armIdle()
 	}
-	m.pinned = nil
+	ps.pinned = nil
+	ps.pinnedEmulates = false
 	return nil
+}
+
+// ClearViewport lifts the default session's viewport pin.
+func (m *Manager) ClearViewport() error {
+	return m.defaultPage().ClearViewport()
 }
 
 // pinResizePollInterval is how often the pinned-viewport watcher reads the
@@ -602,33 +849,34 @@ func (m *Manager) ClearViewport() error {
 // so tests can shorten it.
 var pinResizePollInterval = 400 * time.Millisecond
 
-// pinResizePollLocked returns the watcher tick, honoring the test override.
-func (m *Manager) pinResizePoll() time.Duration {
-	if m.opts.PinResizePoll > 0 {
-		return m.opts.PinResizePoll
+// pinResizePoll returns the watcher tick, honoring the test override. Callers
+// hold ps.mu.
+func (ps *pageSession) pinResizePoll() time.Duration {
+	if ps.m.opts.PinResizePoll > 0 {
+		return ps.m.opts.PinResizePoll
 	}
 	return pinResizePollInterval
 }
 
-// startPinWatchLocked, called after the pin is armed (headful only), starts
-// the watcher that keeps the MAINTAINER in control: whenever the real window
-// is resized by hand (drag handle, snap, restore, maximize), the emulation is
-// lifted so the page mirrors the window again. The device-metrics canvas is
-// otherwise frozen at the pinned size and reads as a broken, non-responsive
-// app. The window's own size is never touched by the watcher — the
-// maintainer's geometry stands. The watcher also clears an UNTRACKED override
-// (a capture error path or a foreign tool can leave one armed while
-// m.pinned is nil): clearing an override that isn't armed is a harmless no-op.
-// Callers hold m.mu. When the pin is armed and nothing changed, the watcher
-// exits silently at pin clear, teardown, or manager close.
-func (m *Manager) startPinWatchLocked() {
-	if m.opts.Headless || m.pinWatchStop != nil || m.page == nil {
+// startPinWatchLocked, called after the default session's headful pin is
+// armed, starts the watcher that keeps the MAINTAINER in control: whenever
+// the real window is resized by hand (drag handle, snap, restore, maximize),
+// the emulation is lifted so the page mirrors the window again. The window's
+// own size is never touched by the watcher — the maintainer's geometry
+// stands. The watcher also clears an UNTRACKED override (a capture error path
+// or a foreign tool can leave one armed while ps.pinned is nil): clearing an
+// override that isn't armed is a harmless no-op. Callers hold ps.mu. When the
+// pin is armed and nothing changed, the watcher exits silently at pin clear,
+// teardown, or manager close.
+func (ps *pageSession) startPinWatchLocked() {
+	if ps.m.isHeadless() || ps.pinWatchStop != nil || ps.page == nil {
 		return
 	}
 	stop := make(chan struct{})
-	m.pinWatchStop = stop
-	page := m.page
-	poll := m.pinResizePoll()
+	ps.pinWatchStop = stop
+	page := ps.page
+	gen := ps.generation
+	poll := ps.pinResizePoll()
 	go func() {
 		// Settle first: after a programmatic unmaximize the WM (e.g. GNOME
 		// restore-tiling, snap decisions) keeps adjusting the frame for a few
@@ -642,7 +890,7 @@ func (m *Manager) startPinWatchLocked() {
 		settle := time.NewTicker(poll)
 		defer settle.Stop()
 		budget := time.Now().Add(8 * poll)
-		last, ok := m.watcherOuterDims(page)
+		last, ok := ps.watcherOuterDims(page, gen)
 		if !ok {
 			return
 		}
@@ -652,7 +900,7 @@ func (m *Manager) startPinWatchLocked() {
 				return
 			case <-settle.C:
 			}
-			cur, ok := m.watcherOuterDims(page)
+			cur, ok := ps.watcherOuterDims(page, gen)
 			if !ok {
 				return
 			}
@@ -669,9 +917,15 @@ func (m *Manager) startPinWatchLocked() {
 				return
 			case <-ticker.C:
 			}
-			m.mu.Lock()
-			if m.pinned == nil || m.page != page || m.closed {
-				m.mu.Unlock()
+			ps.mu.Lock()
+			select {
+			case <-stop:
+				ps.mu.Unlock()
+				return
+			default:
+			}
+			if ps.pinned == nil || ps.page != page || ps.generation != gen || ps.m.isClosed() {
+				ps.mu.Unlock()
 				return
 			}
 			dims, err := outerDims(page)
@@ -683,23 +937,23 @@ func (m *Manager) startPinWatchLocked() {
 				// the override for our pin is now (or just) gone.
 				last = dims
 				_ = page.SetViewport(nil)
-				m.pinned = nil
-				m.frameOverhead = measureFrameOverhead(page)
-				m.stopPinWatcherLocked()
-				m.mu.Unlock()
+				ps.pinned = nil
+				ps.frameOverhead = measureFrameOverhead(page)
+				ps.stopPinWatcherLocked()
+				ps.mu.Unlock()
 				return
 			}
-			m.mu.Unlock()
+			ps.mu.Unlock()
 		}
 	}()
 }
 
 // watcherOuterDims reads the window's outer size for the watcher. ok=false
 // ends the watcher contract (bad read, different page, pin gone, closed).
-func (m *Manager) watcherOuterDims(page *rod.Page) ([2]int, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.pinned == nil || m.page != page || m.closed {
+func (ps *pageSession) watcherOuterDims(page *rod.Page, gen uint64) ([2]int, bool) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	if ps.pinned == nil || ps.page != page || ps.generation != gen || ps.m.isClosed() {
 		return [2]int{}, false
 	}
 	dims, err := outerDims(page)
@@ -709,11 +963,11 @@ func (m *Manager) watcherOuterDims(page *rod.Page) ([2]int, bool) {
 	return dims, true
 }
 
-// stopPinWatcherLocked stops the user-resize watcher. Callers hold m.mu.
-func (m *Manager) stopPinWatcherLocked() {
-	if m.pinWatchStop != nil {
-		close(m.pinWatchStop)
-		m.pinWatchStop = nil
+// stopPinWatcherLocked stops the user-resize watcher. Callers hold ps.mu.
+func (ps *pageSession) stopPinWatcherLocked() {
+	if ps.pinWatchStop != nil {
+		close(ps.pinWatchStop)
+		ps.pinWatchStop = nil
 	}
 }
 
@@ -752,8 +1006,9 @@ func realDims(page *rod.Page) ([2]float64, error) {
 	return [2]float64{raw.W, raw.H}, nil
 }
 
-func (m *Manager) pinWindowTo(page *rod.Page, width, height int) error {
-	ok := m.pinWindowFeedback(page, width, height)
+// pinWindowTo sizes the real window to the requested content pair.
+func pinWindowTo(page *rod.Page, width, height int) error {
+	ok := pinWindowFeedback(page, width, height)
 	if ok {
 		return nil
 	}
@@ -763,7 +1018,7 @@ func (m *Manager) pinWindowTo(page *rod.Page, width, height int) error {
 	// tiny canvas". A forced relayout — a brief emulation cycle plus a reload
 	// (the page re-inits at the current window) — resyncs it; then converge.
 	_ = forceRelayout(page)
-	_ = m.pinWindowFeedback(page, width, height)
+	_ = pinWindowFeedback(page, width, height)
 	return nil
 }
 
@@ -776,7 +1031,7 @@ func (m *Manager) pinWindowTo(page *rod.Page, width, height int) error {
 // cancels algebraically. At most pinWindowMaxPasses passes; reported false
 // when the passes end with the pair still off (the caller then relayouts).
 // The window ends normal: maximize and an exact size contradict.
-func (m *Manager) pinWindowFeedback(page *rod.Page, width, height int) bool {
+func pinWindowFeedback(page *rod.Page, width, height int) bool {
 	const maxPasses = 3
 	for pass := 0; pass < maxPasses; pass++ {
 		// Give the window manager a beat before each read so the POST-set
@@ -841,7 +1096,7 @@ func (m *Manager) pinWindowFeedback(page *rod.Page, width, height int) bool {
 // window's enforced minimum reads its remainder as Chrome's default gray —
 // with the app's own colour there the strip disappears into the layout.
 // Best effort: any failure just leaves Chrome's default.
-func (m *Manager) matchWebviewBackground(page *rod.Page) {
+func matchWebviewBackground(page *rod.Page) {
 	res, err := page.Eval(`() => getComputedStyle(document.body).backgroundColor`)
 	if err != nil {
 		return

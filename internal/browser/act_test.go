@@ -72,7 +72,7 @@ func TestScrollLockedRejectsJunkWithoutLaunching(t *testing.T) {
 	m := testManager(t, NewOptions())
 	t.Cleanup(m.Close)
 	// Junk values parse-fail before any page access; the browser stays down.
-	err := m.scrollLocked(nil, "not-a-number")
+	err := scrollLocked(nil, "not-a-number")
 	if err == nil || !strings.Contains(err.Error(), "scroll value") {
 		t.Fatalf("scrollLocked junk = %v, want a scroll-value error", err)
 	}

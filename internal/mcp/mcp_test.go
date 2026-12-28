@@ -18,7 +18,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gothicframework/cli/v4/internal/browser"
@@ -62,7 +64,10 @@ func (t *fakeTake) TakeDir() string {
 // fakeBrowser implements BrowserPort: canned stills (real PNG + manifest
 // files in a temp dir), a canned take, recorded calls, and an Eval dispatch.
 type fakeBrowser struct {
-	calls []string
+	pool       *fakePool
+	name       string
+	currentURL string
+	calls      []string
 
 	stillErr  error
 	recordErr error
@@ -96,6 +101,7 @@ type fakeEvalRule struct{ needle, result string }
 
 func (f *fakeBrowser) Open(url string) error {
 	f.calls = append(f.calls, "open:"+url)
+	f.currentURL = url
 	return nil
 }
 
@@ -199,6 +205,82 @@ func (f *fakeBrowser) Console(last int) []browser.ConsoleEntry {
 		return f.console[:last]
 	}
 	return f.console
+}
+
+// fakePool is the multi-page BrowserPool fake: each page label gets its own
+// fakeBrowser copy so tests can observe per-page isolation.
+type fakePool struct {
+	mu       sync.Mutex
+	template *fakeBrowser
+	byName   map[string]*fakeBrowser
+	closed   []string
+}
+
+func newFakePool(tpl *fakeBrowser) *fakePool {
+	return &fakePool{template: tpl, byName: map[string]*fakeBrowser{}}
+}
+
+func cloneFakeBrowser(tpl *fakeBrowser) *fakeBrowser {
+	f := *tpl
+	f.pool = nil
+	f.name = ""
+	f.currentURL = ""
+	f.calls = nil
+	f.captureNum = 0
+	f.active = nil
+	f.evalRules = append([]fakeEvalRule(nil), tpl.evalRules...)
+	f.console = append([]browser.ConsoleEntry(nil), tpl.console...)
+	if tpl.take != nil {
+		f.take = &fakeTake{manifest: tpl.take.manifest}
+	}
+	return &f
+}
+
+func (p *fakePool) ensure(name string) *fakeBrowser {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if f, ok := p.byName[name]; ok {
+		return f
+	}
+	f := cloneFakeBrowser(p.template)
+	f.pool = p
+	f.name = name
+	p.byName[name] = f
+	return f
+}
+
+func (p *fakePool) Page(name string) (BrowserPort, error) {
+	return p.ensure(name), nil
+}
+
+func (p *fakePool) Pages() ([]PageInfo, error) {
+	p.mu.Lock()
+	names := make([]string, 0, len(p.byName))
+	for name := range p.byName {
+		names = append(names, name)
+	}
+	p.mu.Unlock()
+	sort.Strings(names)
+	out := make([]PageInfo, 0, len(names))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, name := range names {
+		f := p.byName[name]
+		rec := f.active != nil && !f.active.stopped
+		out = append(out, PageInfo{Name: name, URL: f.currentURL, Recording: rec})
+	}
+	return out, nil
+}
+
+func (p *fakePool) ClosePage(name string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, ok := p.byName[name]; !ok {
+		return fmt.Errorf("no such page %q", name)
+	}
+	delete(p.byName, name)
+	p.closed = append(p.closed, name)
+	return nil
 }
 
 // fakeBuilder implements BuildPort, recording which stage ran.
@@ -429,6 +511,7 @@ func writeTestPNG(path string, alternate bool) error {
 // rig is one MCP server + connected in-memory client over fakes.
 type rig struct {
 	browser  *fakeBrowser
+	pool     *fakePool
 	builder  *fakeBuilder
 	timeline *fakeTimeline
 	marks    *fakeMarkSink
@@ -489,10 +572,11 @@ func newSkillsRig(t *testing.T, sk SkillsPort, baseline map[string]string) *rig 
 	}))
 	t.Cleanup(pageSrv.Close)
 	fb.pageURL = pageSrv.URL
+	pool := newFakePool(fb)
 
 	srv := buildServer(func() *Capability {
 		return &Capability{
-			Browser:       fb,
+			Browser:       pool,
 			Build:         b,
 			Timeline:      ft,
 			Skills:        sk,
@@ -514,7 +598,11 @@ func newSkillsRig(t *testing.T, sk SkillsPort, baseline map[string]string) *rig 
 	}
 	t.Cleanup(func() { _ = cs.Close() })
 
-	return &rig{browser: fb, builder: b, timeline: ft, marks: fk, skills: sk, client: cs}
+	defaultName := cs.ID()
+	if defaultName == "" {
+		defaultName = browser.DefaultSession
+	}
+	return &rig{browser: pool.ensure(defaultName), pool: pool, builder: b, timeline: ft, marks: fk, skills: sk, client: cs}
 }
 
 // newRig builds the default rig: the real embedded skill set, no pins, no
@@ -564,7 +652,8 @@ func TestToolListMatchesContract(t *testing.T) {
 	want := map[string]bool{
 		toolNavigate: true, toolAct: true, toolProbe: true, toolBrowserMode: true,
 		toolSetViewport: true,
-		toolView:        true, toolZoom: true, toolDiff: true, toolCompare: true,
+		toolPages:       true, toolClosePage: true,
+		toolView: true, toolZoom: true, toolDiff: true, toolCompare: true,
 		toolRecordStart: true, toolRecordStop: true, toolRecordMark: true, toolRecordFrames: true,
 		toolTrace: true, toolLogs: true, toolAudit: true,
 		toolBuildTempl: true, toolBuildCSS: true, toolBuildWasm: true, toolBuildGo: true,
@@ -1321,7 +1410,8 @@ func TestReadSkillResource(t *testing.T) {
 // ── compile-time assertions: the concrete machinery satisfies the ports ─────
 
 var (
-	_ BrowserPort = browserPort{}
+	_ BrowserPort = browserPagePort{}
+	_ BrowserPool = browserPool{}
 	_ TakePort    = (*browser.Take)(nil)
 	_ BuildPort   = (*buildctl.Controller)(nil)
 	_ SkillsPort  = (*skills.Set)(nil)

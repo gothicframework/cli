@@ -22,6 +22,7 @@ import (
 // ── view ───────────────────────────────────────────────────────────────────
 
 type viewIn struct {
+	Page        string `json:"page,omitempty" jsonschema:"optional page label for an isolated parallel page (omit = this MCP connection's own page)"`
 	URL         string `json:"url,omitempty" jsonschema:"navigate here first (optional)"`
 	Widths      []int  `json:"widths,omitempty" jsonschema:"one viewport width per view (optional; default = the current viewport)"`
 	IncludeText bool   `json:"include_text,omitempty" jsonschema:"include the page-view text payload in the result (the heavy form; default = paths only)"`
@@ -43,12 +44,12 @@ type pageViewEntry struct {
 	Text         string `json:"text,omitempty"`
 }
 
-func (s *surface) viewTool(ctx context.Context, _ *mcp.CallToolRequest, in viewIn) (*mcp.CallToolResult, viewOut, error) {
+func (s *surface) viewTool(ctx context.Context, req *mcp.CallToolRequest, in viewIn) (*mcp.CallToolResult, viewOut, error) {
 	c, err := s.currentCap()
 	if err != nil {
 		return nil, viewOut{}, err
 	}
-	b, err := c.needBrowser()
+	b, _, err := pageBrowser(c, req, in.Page)
 	if err != nil {
 		return nil, viewOut{}, err
 	}
@@ -138,6 +139,7 @@ func decodePNGFile(path string) (image.Image, error) {
 // ── zoom ───────────────────────────────────────────────────────────────────
 
 type zoomIn struct {
+	Page     string `json:"page,omitempty" jsonschema:"optional page label for an isolated parallel page (omit = this MCP connection's own page)"`
 	Selector string `json:"selector" jsonschema:"CSS selector of the region to zoom into (matched against the DOM manifest's selectors)"`
 	URL      string `json:"url,omitempty" jsonschema:"navigate here first (optional)"`
 }
@@ -151,12 +153,12 @@ type zoomOut struct {
 	Text   string `json:"text,omitempty" jsonschema:"the page-view payload of just the region"`
 }
 
-func (s *surface) zoomTool(ctx context.Context, _ *mcp.CallToolRequest, in zoomIn) (*mcp.CallToolResult, zoomOut, error) {
+func (s *surface) zoomTool(ctx context.Context, req *mcp.CallToolRequest, in zoomIn) (*mcp.CallToolResult, zoomOut, error) {
 	c, err := s.currentCap()
 	if err != nil {
 		return nil, zoomOut{}, err
 	}
-	b, err := c.needBrowser()
+	b, _, err := pageBrowser(c, req, in.Page)
 	if err != nil {
 		return nil, zoomOut{}, err
 	}
@@ -277,6 +279,7 @@ func writePNGFile(path string, img image.Image) error {
 // ── diff ───────────────────────────────────────────────────────────────────
 
 type diffIn struct {
+	Page  string `json:"page,omitempty" jsonschema:"optional page label for an isolated parallel page (omit = this MCP connection's own page)"`
 	URL   string `json:"url,omitempty" jsonschema:"navigate here first (optional)"`
 	Width int    `json:"width,omitempty" jsonschema:"viewport width of the compared still (must be stable across a diff pair)"`
 }
@@ -297,12 +300,12 @@ type baselineState struct {
 	img   image.Image
 }
 
-func (s *surface) diffTool(ctx context.Context, _ *mcp.CallToolRequest, in diffIn) (*mcp.CallToolResult, diffOut, error) {
+func (s *surface) diffTool(ctx context.Context, req *mcp.CallToolRequest, in diffIn) (*mcp.CallToolResult, diffOut, error) {
 	c, err := s.currentCap()
 	if err != nil {
 		return nil, diffOut{}, err
 	}
-	b, err := c.needBrowser()
+	b, page, err := pageBrowser(c, req, in.Page)
 	if err != nil {
 		return nil, diffOut{}, err
 	}
@@ -323,10 +326,11 @@ func (s *surface) diffTool(ctx context.Context, _ *mcp.CallToolRequest, in diffI
 		return nil, diffOut{}, err
 	}
 
+	st := s.stateFor(page)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.baseline == nil {
-		s.baseline = &baselineState{url: still.URL, width: still.Width, img: img}
+	if st.baseline == nil {
+		st.baseline = &baselineState{url: still.URL, width: still.Width, img: img}
 		return nil, diffOut{
 			OK:          true,
 			BaselineSet: true,
@@ -334,8 +338,8 @@ func (s *surface) diffTool(ctx context.Context, _ *mcp.CallToolRequest, in diffI
 			PNG:         still.PNGPath,
 		}, nil
 	}
-	changed, total := gridDelta(s.baseline.img, img)
-	s.baseline = &baselineState{url: still.URL, width: still.Width, img: img}
+	changed, total := gridDelta(st.baseline.img, img)
+	st.baseline = &baselineState{url: still.URL, width: still.Width, img: img}
 	return nil, diffOut{
 		OK:      true,
 		Changed: changed,
@@ -395,6 +399,7 @@ func cellBrightnessDiff(img image.Image, b image.Rectangle, gw, gh, gx, gy int) 
 // ── compare ────────────────────────────────────────────────────────────────
 
 type compareIn struct {
+	Page        string `json:"page,omitempty" jsonschema:"optional page label for an isolated parallel page (omit = this MCP connection's own page)"`
 	URL         string `json:"url,omitempty" jsonschema:"navigate here first (optional)"`
 	Widths      []int  `json:"widths" jsonschema:"exactly two viewport widths to compare"`
 	IncludeText bool   `json:"include_text,omitempty" jsonschema:"include both full page-view payloads (heavy)"`
@@ -409,12 +414,12 @@ type compareOut struct {
 	Summary string          `json:"summary,omitempty"`
 }
 
-func (s *surface) compareTool(ctx context.Context, _ *mcp.CallToolRequest, in compareIn) (*mcp.CallToolResult, compareOut, error) {
+func (s *surface) compareTool(ctx context.Context, req *mcp.CallToolRequest, in compareIn) (*mcp.CallToolResult, compareOut, error) {
 	c, err := s.currentCap()
 	if err != nil {
 		return nil, compareOut{}, err
 	}
-	b, err := c.needBrowser()
+	b, _, err := pageBrowser(c, req, in.Page)
 	if err != nil {
 		return nil, compareOut{}, err
 	}

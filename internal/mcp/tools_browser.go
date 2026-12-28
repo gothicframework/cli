@@ -15,20 +15,22 @@ import (
 // ── navigate ───────────────────────────────────────────────────────────────
 
 type navigateIn struct {
-	URL string `json:"url" jsonschema:"the dev-origin URL to open (allowlist-gated)"`
+	Page string `json:"page,omitempty" jsonschema:"optional page label for an isolated parallel page (omit = this MCP connection's own page)"`
+	URL  string `json:"url" jsonschema:"the dev-origin URL to open (allowlist-gated)"`
 }
 
 type navigateOut struct {
-	OK  bool   `json:"ok"`
-	URL string `json:"url"`
+	OK   bool   `json:"ok"`
+	URL  string `json:"url"`
+	Page string `json:"page,omitempty"`
 }
 
-func (s *surface) navigateTool(ctx context.Context, _ *mcp.CallToolRequest, in navigateIn) (*mcp.CallToolResult, navigateOut, error) {
+func (s *surface) navigateTool(ctx context.Context, req *mcp.CallToolRequest, in navigateIn) (*mcp.CallToolResult, navigateOut, error) {
 	c, err := s.currentCap()
 	if err != nil {
 		return nil, navigateOut{}, err
 	}
-	b, err := c.needBrowser()
+	b, page, err := pageBrowser(c, req, in.Page)
 	if err != nil {
 		return nil, navigateOut{}, err
 	}
@@ -38,7 +40,7 @@ func (s *surface) navigateTool(ctx context.Context, _ *mcp.CallToolRequest, in n
 	if err := b.Open(in.URL); err != nil {
 		return nil, navigateOut{}, fmt.Errorf("navigate to %s: %w", in.URL, err)
 	}
-	return nil, navigateOut{OK: true, URL: in.URL}, nil
+	return nil, navigateOut{OK: true, URL: in.URL, Page: page}, nil
 }
 
 // ── act ────────────────────────────────────────────────────────────────────
@@ -50,20 +52,22 @@ type actStep struct {
 }
 
 type actIn struct {
+	Page  string    `json:"page,omitempty" jsonschema:"optional page label for an isolated parallel page (omit = this MCP connection's own page)"`
 	Steps []actStep `json:"steps" jsonschema:"actions to run in order"`
 }
 
 type actOut struct {
-	OK    bool `json:"ok"`
-	Steps int  `json:"steps"`
+	OK    bool   `json:"ok"`
+	Steps int    `json:"steps"`
+	Page  string `json:"page,omitempty"`
 }
 
-func (s *surface) actTool(ctx context.Context, _ *mcp.CallToolRequest, in actIn) (*mcp.CallToolResult, actOut, error) {
+func (s *surface) actTool(ctx context.Context, req *mcp.CallToolRequest, in actIn) (*mcp.CallToolResult, actOut, error) {
 	c, err := s.currentCap()
 	if err != nil {
 		return nil, actOut{}, err
 	}
-	b, err := c.needBrowser()
+	b, page, err := pageBrowser(c, req, in.Page)
 	if err != nil {
 		return nil, actOut{}, err
 	}
@@ -77,18 +81,20 @@ func (s *surface) actTool(ctx context.Context, _ *mcp.CallToolRequest, in actIn)
 	if err := b.Act(ctx, steps); err != nil {
 		return nil, actOut{}, err
 	}
-	return nil, actOut{OK: true, Steps: len(steps)}, nil
+	return nil, actOut{OK: true, Steps: len(steps), Page: page}, nil
 }
 
 // ── probe ──────────────────────────────────────────────────────────────────
 
 type probeIn struct {
+	Page string `json:"page,omitempty" jsonschema:"optional page label for an isolated parallel page (omit = this MCP connection's own page)"`
 	Expr string `json:"expr,omitempty" jsonschema:"a rod-style JS function expression (\"() => …\") returning a JSON-serializable value; empty = the standard page-state probe"`
 }
 
 type probeOut struct {
 	OK    bool   `json:"ok"`
 	Value string `json:"value,omitempty" jsonschema:"the JSON-serialized result"`
+	Page  string `json:"page,omitempty"`
 }
 
 // probeDefaultJS is the standard page-state probe: identity, readiness, and
@@ -108,12 +114,12 @@ const probeDefaultJS = `() => JSON.stringify({
   }
 })`
 
-func (s *surface) probeTool(ctx context.Context, _ *mcp.CallToolRequest, in probeIn) (*mcp.CallToolResult, probeOut, error) {
+func (s *surface) probeTool(ctx context.Context, req *mcp.CallToolRequest, in probeIn) (*mcp.CallToolResult, probeOut, error) {
 	c, err := s.currentCap()
 	if err != nil {
 		return nil, probeOut{}, err
 	}
-	b, err := c.needBrowser()
+	b, page, err := pageBrowser(c, req, in.Page)
 	if err != nil {
 		return nil, probeOut{}, err
 	}
@@ -128,7 +134,7 @@ func (s *surface) probeTool(ctx context.Context, _ *mcp.CallToolRequest, in prob
 	if err != nil {
 		return nil, probeOut{}, fmt.Errorf("probe: %w", err)
 	}
-	return nil, probeOut{OK: true, Value: val}, nil
+	return nil, probeOut{OK: true, Value: val, Page: page}, nil
 }
 
 // ── browser_mode ───────────────────────────────────────────────────────────
@@ -143,12 +149,12 @@ type browserModeOut struct {
 	Running  bool `json:"running"`
 }
 
-func (s *surface) browserModeTool(ctx context.Context, _ *mcp.CallToolRequest, in browserModeIn) (*mcp.CallToolResult, browserModeOut, error) {
+func (s *surface) browserModeTool(ctx context.Context, req *mcp.CallToolRequest, in browserModeIn) (*mcp.CallToolResult, browserModeOut, error) {
 	c, err := s.currentCap()
 	if err != nil {
 		return nil, browserModeOut{}, err
 	}
-	b, err := c.needBrowser()
+	b, _, err := pageBrowser(c, req, "")
 	if err != nil {
 		return nil, browserModeOut{}, err
 	}
@@ -161,23 +167,25 @@ func (s *surface) browserModeTool(ctx context.Context, _ *mcp.CallToolRequest, i
 // ── set_viewport ───────────────────────────────────────────────────────────
 
 type setViewportIn struct {
-	Width  int  `json:"width,omitempty" jsonschema:"viewport width in pixels; 0 with clear leaves the browser unpinned"`
-	Height int  `json:"height,omitempty" jsonschema:"viewport height in pixels; 0 keeps the page's current height"`
-	Mobile bool `json:"mobile,omitempty" jsonschema:"emulate a mobile device (viewport meta tag, overlay scrollbars, text autosizing)"`
-	Clear  bool `json:"clear,omitempty" jsonschema:"true = clear any pinned viewport"`
+	Page   string `json:"page,omitempty" jsonschema:"optional page label for an isolated parallel page (omit = this MCP connection's own page)"`
+	Width  int    `json:"width,omitempty" jsonschema:"viewport width in pixels; 0 with clear leaves the page unpinned"`
+	Height int    `json:"height,omitempty" jsonschema:"viewport height in pixels; 0 keeps the page's current height"`
+	Mobile bool   `json:"mobile,omitempty" jsonschema:"emulate a mobile device (viewport meta tag, overlay scrollbars, text autosizing)"`
+	Clear  bool   `json:"clear,omitempty" jsonschema:"true = clear any pinned viewport"`
 }
 
 type setViewportOut struct {
 	OK     bool   `json:"ok"`
 	Pinned string `json:"pinned,omitempty" jsonschema:"the pinned override (e.g. 375x812 mobile), or the clear marker"`
+	Page   string `json:"page,omitempty"`
 }
 
-func (s *surface) setViewportTool(ctx context.Context, _ *mcp.CallToolRequest, in setViewportIn) (*mcp.CallToolResult, setViewportOut, error) {
+func (s *surface) setViewportTool(ctx context.Context, req *mcp.CallToolRequest, in setViewportIn) (*mcp.CallToolResult, setViewportOut, error) {
 	c, err := s.currentCap()
 	if err != nil {
 		return nil, setViewportOut{}, err
 	}
-	b, err := c.needBrowser()
+	b, page, err := pageBrowser(c, req, in.Page)
 	if err != nil {
 		return nil, setViewportOut{}, err
 	}
@@ -185,7 +193,7 @@ func (s *surface) setViewportTool(ctx context.Context, _ *mcp.CallToolRequest, i
 		if err := b.ClearViewport(); err != nil {
 			return nil, setViewportOut{}, err
 		}
-		return nil, setViewportOut{OK: true, Pinned: "(cleared)"}, nil
+		return nil, setViewportOut{OK: true, Pinned: "(cleared)", Page: page}, nil
 	}
 	if err := b.SetViewport(in.Width, in.Height, in.Mobile); err != nil {
 		return nil, setViewportOut{}, err
@@ -194,5 +202,5 @@ func (s *surface) setViewportTool(ctx context.Context, _ *mcp.CallToolRequest, i
 	if in.Mobile {
 		label += " mobile"
 	}
-	return nil, setViewportOut{OK: true, Pinned: label}, nil
+	return nil, setViewportOut{OK: true, Pinned: label, Page: page}, nil
 }

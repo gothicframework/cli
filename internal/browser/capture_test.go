@@ -419,9 +419,10 @@ func TestCaptureStillAndTake(t *testing.T) {
 
 // pageDims exposes the page's current inner size (test helper).
 func (m *Manager) pageDims() ([2]float64, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	page, err := m.pageLocked()
+	ps := m.defaultPage().ps
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	page, err := ps.ensurePageLocked(false)
 	if err != nil {
 		return [2]float64{}, err
 	}

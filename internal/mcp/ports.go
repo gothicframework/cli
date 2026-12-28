@@ -17,9 +17,9 @@ import (
 	"github.com/gothicframework/cli/v4/internal/skills"
 )
 
-// BrowserPort is the managed-browser surface the tools use.
-// NewBrowserPort adapts cli/internal/browser.Manager (whose StartRecording
-// returns the concrete *Take) to the interface.
+// BrowserPort is the page-bound browser surface the tools use. One
+// BrowserPort drives one named session's isolated page; calls on different
+// BrowserPorts (different page sessions) run in parallel.
 type BrowserPort interface {
 	Open(url string) error
 	Act(ctx context.Context, steps []browser.Step) error
@@ -27,17 +27,33 @@ type BrowserPort interface {
 	StartRecording(opts browser.RecordOptions) (TakePort, error)
 	ActiveTake() TakePort
 	SetHeadless(headless bool) error
-	// SetViewport pins a device-metrics override on the managed page until
+	// SetViewport pins a device-metrics override on this page until
 	// ClearViewport; height 0 keeps the page's current height.
 	SetViewport(width, height int, mobile bool) error
 	ClearViewport() error
-	// Console returns the page's retained console errors/warnings, newest
+	// Console returns this page's retained console errors/warnings, newest
 	// first; last <= 0 returns the whole ring.
 	Console(last int) []browser.ConsoleEntry
 	Running() bool
 	// Eval runs one rod-style JS function expression ("() => …") in the page
 	// and returns its value serialized. Promise results are awaited.
 	Eval(js string) (string, error)
+}
+
+// PageInfo describes one live named page session for the pages tool.
+type PageInfo struct {
+	Name      string `json:"name"`
+	URL       string `json:"url,omitempty"`
+	Recording bool   `json:"recording,omitempty"`
+}
+
+// BrowserPool is the multi-page browser surface: it hands out one isolated
+// BrowserPort per page label, lists the live pages, and closes one page
+// without disturbing the others.
+type BrowserPool interface {
+	Page(name string) (BrowserPort, error)
+	Pages() ([]PageInfo, error)
+	ClosePage(name string) error
 }
 
 // TakePort is the recording handle the record tools drive. *browser.Take
@@ -89,47 +105,77 @@ type TimelinePort interface {
 // timeline. Production posts to the proxy's bus ingest endpoint.
 type MarkSink func(event string, payload map[string]any) error
 
-// browserPort adapts *browser.Manager to BrowserPort: the adapter exists only
-// because Manager.StartRecording returns the concrete *Take type.
-type browserPort struct{ m *browser.Manager }
+// browserPool adapts *browser.Manager to BrowserPool.
+type browserPool struct{ m *browser.Manager }
 
-// NewBrowserPort adapts a managed browser Manager to the BrowserPort.
-func NewBrowserPort(m *browser.Manager) BrowserPort { return browserPort{m: m} }
+// NewBrowserPool adapts a managed browser Manager to the multi-page
+// BrowserPool the MCP tools drive.
+func NewBrowserPool(m *browser.Manager) BrowserPool { return browserPool{m: m} }
 
-func (a browserPort) Open(url string) error { return a.m.Open(url) }
-
-func (a browserPort) Act(ctx context.Context, steps []browser.Step) error {
-	return a.m.Act(ctx, steps)
+func (a browserPool) Page(name string) (BrowserPort, error) {
+	s, err := a.m.Page(name)
+	if err != nil {
+		return nil, err
+	}
+	return browserPagePort{m: a.m, s: s}, nil
 }
 
-func (a browserPort) CaptureStill(ctx context.Context, opts browser.StillOptions) ([]browser.StillResult, error) {
-	return a.m.CaptureStill(ctx, opts)
+func (a browserPool) Pages() ([]PageInfo, error) {
+	infos := a.m.Pages()
+	out := make([]PageInfo, 0, len(infos))
+	for _, info := range infos {
+		out = append(out, PageInfo{Name: info.Name, URL: info.URL, Recording: info.Recording})
+	}
+	return out, nil
 }
 
-func (a browserPort) StartRecording(opts browser.RecordOptions) (TakePort, error) {
-	return a.m.StartRecording(opts)
+func (a browserPool) ClosePage(name string) error { return a.m.ClosePage(name) }
+
+// browserPagePort adapts one browser.Session to BrowserPort: the adapter
+// exists only because Session.StartRecording returns the concrete *Take type.
+type browserPagePort struct {
+	m *browser.Manager
+	s *browser.Session
 }
 
-// ActiveTake resolves the manager's concrete *Take to the interface, with
+func (a browserPagePort) Open(url string) error { return a.s.Open(url) }
+
+func (a browserPagePort) Act(ctx context.Context, steps []browser.Step) error {
+	return a.s.Act(ctx, steps)
+}
+
+func (a browserPagePort) CaptureStill(ctx context.Context, opts browser.StillOptions) ([]browser.StillResult, error) {
+	return a.s.CaptureStill(ctx, opts)
+}
+
+func (a browserPagePort) StartRecording(opts browser.RecordOptions) (TakePort, error) {
+	take, err := a.s.StartRecording(opts)
+	if err != nil {
+		return nil, err
+	}
+	return take, nil
+}
+
+// ActiveTake resolves the session's concrete *Take to the interface, with
 // the nil *Take unwrapped to a nil interface so callers' nil checks work.
-func (a browserPort) ActiveTake() TakePort {
-	t := a.m.ActiveTake()
+func (a browserPagePort) ActiveTake() TakePort {
+	t := a.s.ActiveTake()
 	if t == nil {
 		return nil
 	}
 	return t
 }
 
-func (a browserPort) SetHeadless(headless bool) error { return a.m.SetHeadless(headless) }
+func (a browserPagePort) SetHeadless(headless bool) error { return a.m.SetHeadless(headless) }
 
-func (a browserPort) SetViewport(width, height int, mobile bool) error {
-	return a.m.SetViewport(width, height, mobile)
+func (a browserPagePort) SetViewport(width, height int, mobile bool) error {
+	return a.s.SetViewport(width, height, mobile)
 }
 
-func (a browserPort) ClearViewport() error { return a.m.ClearViewport() }
+func (a browserPagePort) ClearViewport() error { return a.s.ClearViewport() }
 
-func (a browserPort) Console(last int) []browser.ConsoleEntry { return a.m.Console(last) }
+func (a browserPagePort) Console(last int) []browser.ConsoleEntry { return a.s.Console(last) }
 
-func (a browserPort) Running() bool { return a.m.Running() }
+func (a browserPagePort) Running() bool { return a.m.Running() }
 
-func (a browserPort) Eval(js string) (string, error) { return a.m.Eval(js) }
+func (a browserPagePort) Eval(js string) (string, error) { return a.s.Eval(js) }

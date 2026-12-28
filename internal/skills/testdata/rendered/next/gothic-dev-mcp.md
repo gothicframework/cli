@@ -62,11 +62,46 @@ per session with `browser_mode`.
 - **`probe` reads, `act` changes**: a probe is read-style by contract; any
   change goes through `act`.
 
+## Parallel agents and isolated pages
+
+Multiple agents can use the dev MCP at the same time without clobbering each
+other. Every page tool accepts an optional **`page`** label:
+
+- **Omit `page`** and the tool uses this MCP connection's own page (keyed by
+  the MCP session ID). Different MCP clients therefore get different pages by
+  default.
+- **Pass `page: "agent-a"`** (any short label: letters, digits, `-`, `_`, `.`,
+  `:`) when several agents share one MCP connection (for example subagents in
+  one OpenCode instance) or when one agent wants separate pages for separate
+  flows. Each label gets its own isolated tab inside its own browser context:
+  DOM, cookies, localStorage, viewport pin, diff baseline, console ring and
+  recording are per page.
+- **`pages`** lists the open pages (with URL, recording state and which page is
+  this connection's current one). **`close_page`** closes one page and frees
+  its memory without touching the others; a closed page (or a page that never
+  existed yet) is recreated fresh on its next use. Close pages you no longer
+  need.
+- The pages share **one browser process**, so extra pages are light (a tab +
+  renderer, not a whole browser). Page operations on different labels run in
+  parallel; calls on the same page serialize.
+- A new page starts at the dev app's home URL; call `navigate` to go anywhere
+  else. All page tools honor `page`: `navigate`, `act`, `probe`, `view`,
+  `zoom`, `diff`, `compare`, `audit`, `record_start`/`record_stop`/
+  `record_frames`, `set_viewport`, and `logs` (for that page's console).
+- **`browser_mode` is browser-wide** (headless/headful belongs to the
+  process): toggling it relaunches the browser and closes all open pages.
+  Each page reopens fresh at home on its next call; its label, console ring
+  and viewport pin survive, but the page DOM and isolated context storage do
+  not. `build_*`, `trace`, `logs`' bus records and `skill*` are shared session
+  surfaces.
+- Recordings are per page, but act marks ride the shared dev bus, so two
+  simultaneous takes see the same mark stream.
+
 ## The recipe: task → tools
 
 | You want to… | Do this |
 |---|---|
-| Check how a page renders | `navigate` → `view` (PNG at one or more widths); `zoom` for one region by CSS selector at full resolution |
+| Check how a page renders | `navigate` → `view` (PNG at one or more widths); `zoom` for one region by CSS selector at full resolution (pass `page: "agent-a"` to work in a parallel isolated page) |
 | Fill a form and submit | `act`: ordered actions (`fill`, `click`, `hover`, `scroll`, `key`, `select`, `goto`) by CSS selector, then `view`/`zoom` the result |
 | Read a value from the page | `probe`: one read-style JS expression (default: a page-state probe) → JSON; example: `({ready: window.__gothicCoreReady})` |
 | Test a mobile layout | `set_viewport` (pin e.g. a 375px width; holds across navigations) → `view`; `compare` captures two widths side by side, cell by cell |
@@ -76,7 +111,8 @@ per session with `browser_mode`.
 | Follow data in the browser | `logs`: the dev bus (topic traffic, durable state, control-plane events, act marks) |
 | Quality-gate a page | `audit`: web-vitals (FCP/LCP/CLS/TBT/INP) + DOM/SEO checks + axe accessibility rules, findings only |
 | Rebuild after edits | `hot-reload` already rebuilds on save; force stages with `build_templ`/`build_css`/`build_wasm`/`build_go`, `sync` for everything in pipeline order, `build_status` to check freshness |
-| Work headless (or back to visible) | `browser_mode`: flips headless/headful per session; profile and pinned viewport survive, re-pin with `set_viewport` after a relaunch |
+| Work headless (or back to visible) | `browser_mode`: flips headless/headful browser-wide (relaunches the browser and closes all pages; labels, console rings and viewport pins survive, pages reopen fresh at home) |
+| Run agents in parallel | let each MCP connection use its own page, or pass a distinct `page` label per agent (e.g. `page: "agent-a"`); `pages` lists them, `close_page` frees one |
 | Find framework guidance | `skillsearch` → `skillinfo` → `skill` (see `gothic-philosophy`) |
 
 ## Worked example: verifying a login form
@@ -121,14 +157,15 @@ redirected).
 
 - Drive the managed browser (`navigate`, `act`, `browser_mode`,
   `set_viewport`) and inspect it (`probe`, `view`, `zoom`, `diff`,
-  `compare`).
+  `compare`) — in this connection's page or in isolated parallel pages via
+  the `page` argument (`pages` lists them, `close_page` frees one).
 - Record and read takes (`record_start`/`stop`/`mark`/`frames`) when motion
   matters, marking the timeline deliberately.
 - Read the server `trace` and the dev bus (`logs`) to follow data end to end.
 - Run the bounded `audit` (web-vitals, SEO, axe) and use the build tools
   (`build_templ`/`build_css`/`build_wasm`/`build_go`/`sync`/`build_status`).
-- Flip the browser headless/headful per session with `browser_mode`; the
-  profile and pinned viewport survive.
+- Flip the browser headless/headful browser-wide with `browser_mode`; the
+  profile survives and pages reopen fresh on their next call.
 
 ## What the agent CANNOT do
 
@@ -143,6 +180,8 @@ redirected).
   `build_status` first: redundant builds queue behind the watcher.
 - Start a second dev session for a "fresh" MCP: one session per machine;
   restarts go through the developer (see *The dev session*).
+- Expect labeled pages to share cookies or DOM: each `page` is an isolated
+  context. Share state through the app/server, not through another page.
 
 ## Pitfalls
 
@@ -153,6 +192,7 @@ redirected).
 | Take too heavy / full of still moments | Recording when motion doesn't matter | `view`/`zoom` PNGs; record only the transition window |
 | Stale render after an edit | Artifacts mid-rebuild | `build_status`, then `sync` or the specific stage |
 | Diff reports nothing after a change | The first `diff` stored the NEW state as baseline | Re-baseline deliberately after a known-good render |
-| Viewport resets unexpectedly | The pin survives navigations, not a browser relaunch | Re-pin with `set_viewport` after `browser_mode` |
+| Viewport resets unexpectedly | `set_viewport` was called for a different `page` label, or the page was recreated | Re-pin with `set_viewport` on the same `page` |
+| Two agents overwrite each other's page | They share one MCP connection and both omit `page` | Give each agent a distinct `page` label (or separate MCP connections) |
 | Behavior unchanged right after editing `ClientSideState` | The WASM stage is still running: paint-first means markup/server paint on the first reload, binaries land on the second | Wait for the second reload; `build_status` tells you when stages are fresh |
 | WASM unchanged after a toolchain or CLI update, no error | The WASM cache key is a source fingerprint: toolchain/CLI-only changes do not invalidate it | `gothic wasm clean`, then `build_wasm` (or `sync`) |

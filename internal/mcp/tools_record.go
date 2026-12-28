@@ -19,6 +19,7 @@ import (
 // ── record_start ───────────────────────────────────────────────────────────
 
 type recordStartIn struct {
+	Page       string `json:"page,omitempty" jsonschema:"optional page label for an isolated parallel page (omit = this MCP connection's own page)"`
 	URL        string `json:"url,omitempty" jsonschema:"navigate here first (optional)"`
 	MaxSeconds int    `json:"max_seconds,omitempty" jsonschema:"auto-stop budget in seconds (default 60)"`
 	MaxFrames  int    `json:"max_frames,omitempty" jsonschema:"frame ceiling (default 1200; the oldest frames drop past it)"`
@@ -30,12 +31,12 @@ type recordStartOut struct {
 	Dir    string `json:"dir"`
 }
 
-func (s *surface) recordStartTool(_ context.Context, _ *mcp.CallToolRequest, in recordStartIn) (*mcp.CallToolResult, recordStartOut, error) {
+func (s *surface) recordStartTool(_ context.Context, req *mcp.CallToolRequest, in recordStartIn) (*mcp.CallToolResult, recordStartOut, error) {
 	c, err := s.currentCap()
 	if err != nil {
 		return nil, recordStartOut{}, err
 	}
-	b, err := c.needBrowser()
+	b, page, err := pageBrowser(c, req, in.Page)
 	if err != nil {
 		return nil, recordStartOut{}, err
 	}
@@ -69,9 +70,10 @@ func (s *surface) recordStartTool(_ context.Context, _ *mcp.CallToolRequest, in 
 	if err != nil {
 		return nil, recordStartOut{}, err
 	}
+	st := s.stateFor(page)
 	s.mu.Lock()
-	s.lastTake = take
-	s.lastManifest = nil
+	st.lastTake = take
+	st.lastManifest = nil
 	s.mu.Unlock()
 	return nil, recordStartOut{OK: true, TakeID: takeID(take), Dir: takeDir(take)}, nil
 }
@@ -79,8 +81,9 @@ func (s *surface) recordStartTool(_ context.Context, _ *mcp.CallToolRequest, in 
 // ── record_stop ────────────────────────────────────────────────────────────
 
 type recordStopIn struct {
-	Discard         bool `json:"discard,omitempty" jsonschema:"true deletes the take directory and returns only the tombstone"`
-	IncludeManifest bool `json:"include_manifest,omitempty" jsonschema:"include the full timeline (frames + marks) — the heavy form"`
+	Page            string `json:"page,omitempty" jsonschema:"optional page label for an isolated parallel page (omit = this MCP connection's own page)"`
+	Discard         bool   `json:"discard,omitempty" jsonschema:"true deletes the take directory and returns only the tombstone"`
+	IncludeManifest bool   `json:"include_manifest,omitempty" jsonschema:"include the full timeline (frames + marks) — the heavy form"`
 }
 
 type recordStopOut struct {
@@ -116,27 +119,28 @@ type takeFrameOut struct {
 	Keyframe bool    `json:"keyframe"`
 }
 
-func (s *surface) recordStopTool(_ context.Context, _ *mcp.CallToolRequest, in recordStopIn) (*mcp.CallToolResult, recordStopOut, error) {
+func (s *surface) recordStopTool(_ context.Context, req *mcp.CallToolRequest, in recordStopIn) (*mcp.CallToolResult, recordStopOut, error) {
 	c, err := s.currentCap()
 	if err != nil {
 		return nil, recordStopOut{}, err
 	}
-	b, err := c.needBrowser()
+	b, page, err := pageBrowser(c, req, in.Page)
 	if err != nil {
 		return nil, recordStopOut{}, err
 	}
+	st := s.stateFor(page)
 	s.mu.Lock()
-	take := s.activeTakeLocked(b)
+	take := s.activeTakeLocked(b, st)
 	s.mu.Unlock()
 	if take == nil {
-		return nil, recordStopOut{}, fmt.Errorf("no recording is active (call record_start first)")
+		return nil, recordStopOut{}, fmt.Errorf("no recording is active on page %q (call record_start first)", page)
 	}
 	manifest, err := take.Stop(in.Discard)
 	s.mu.Lock()
 	if !in.Discard {
-		s.lastManifest = &manifest
+		st.lastManifest = &manifest
 	}
-	s.lastTake = nil
+	st.lastTake = nil
 	s.mu.Unlock()
 	if err != nil {
 		return nil, recordStopOut{}, fmt.Errorf("stop take: %w", err)
@@ -220,7 +224,8 @@ func (s *surface) recordMarkTool(_ context.Context, _ *mcp.CallToolRequest, in r
 // ── record_frames ──────────────────────────────────────────────────────────
 
 type recordFramesIn struct {
-	IncludeFrames bool `json:"include_frames,omitempty" jsonschema:"include the per-frame lines (file names, deltas, keyframes) — the heavy form"`
+	Page          string `json:"page,omitempty" jsonschema:"optional page label for an isolated parallel page (omit = this MCP connection's own page)"`
+	IncludeFrames bool   `json:"include_frames,omitempty" jsonschema:"include the per-frame lines (file names, deltas, keyframes) — the heavy form"`
 }
 
 type recordFramesOut struct {
@@ -237,27 +242,28 @@ type recordFramesOut struct {
 	Note       string         `json:"note,omitempty"`
 }
 
-func (s *surface) recordFramesTool(_ context.Context, _ *mcp.CallToolRequest, in recordFramesIn) (*mcp.CallToolResult, recordFramesOut, error) {
+func (s *surface) recordFramesTool(_ context.Context, req *mcp.CallToolRequest, in recordFramesIn) (*mcp.CallToolResult, recordFramesOut, error) {
 	c, err := s.currentCap()
 	if err != nil {
 		return nil, recordFramesOut{}, err
 	}
-	b, err := c.needBrowser()
+	b, page, err := pageBrowser(c, req, in.Page)
 	if err != nil {
 		return nil, recordFramesOut{}, err
 	}
+	st := s.stateFor(page)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if active := s.activeTakeLocked(b); active != nil {
+	if active := s.activeTakeLocked(b, st); active != nil {
 		out := recordFramesOut{OK: true, Active: true, TakeID: takeID(active), Note: "take is still recording; stop it for the final timeline"}
 		// The active manifest is not final; the on-disk one would race.
 		return nil, out, nil
 	}
-	if s.lastManifest == nil {
-		return nil, recordFramesOut{}, fmt.Errorf("no take in this session yet (record_start, then record_frames)")
+	if st.lastManifest == nil {
+		return nil, recordFramesOut{}, fmt.Errorf("no take on page %q yet (record_start, then record_frames)", page)
 	}
-	m := s.lastManifest
+	m := st.lastManifest
 	out := recordFramesOut{
 		OK:        true,
 		TakeID:    m.ID,
@@ -283,15 +289,15 @@ func (s *surface) recordFramesTool(_ context.Context, _ *mcp.CallToolRequest, in
 	return nil, out, nil
 }
 
-// activeTakeLocked returns the take to stop/read: the browser's active take
-// when one is recording, else the last handle this session started. Callers
+// activeTakeLocked returns the take to stop/read: the page's active take
+// when one is recording, else the last handle this page started. Callers
 // hold s.mu.
-func (s *surface) activeTakeLocked(b BrowserPort) TakePort {
+func (s *surface) activeTakeLocked(b BrowserPort, st *pageState) TakePort {
 	if t := b.ActiveTake(); t != nil {
-		s.lastTake = t
+		st.lastTake = t
 		return t
 	}
-	return s.lastTake
+	return st.lastTake
 }
 
 // takeID/takeDir unwrap the take handle defensively: the handle may be a
