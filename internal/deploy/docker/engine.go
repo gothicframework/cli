@@ -52,11 +52,23 @@ var newECRClient = func(cfg aws.Config) ecrClientIface {
 // secrets, local cache directories, and the Go workspace files. A go.work
 // points at absolute host paths that do not exist inside the image, so shipping
 // it breaks `go build` in the container ("cannot load module … listed in go.work
-// file"). Files like .env, .gothic-cache, and gothic_outputs.json must never
-// reach the Docker daemon because they may contain secrets, build cache, or
-// deploy outputs. The walk below treats a matched non-dir entry as a plain skip,
-// so listing the files here works.
+// file"). Files like .env and its top-level .env.* variants (.env.local,
+// .env.production, …), .gothic-cache, and gothic_outputs.json must never reach
+// the Docker daemon because they may contain secrets, build cache, or deploy
+// outputs. The walk below treats a matched non-dir entry as a plain skip, so
+// listing the files here works.
 var buildContextSkipDirs = []string{".gothicCli", ".gothic-cache", ".env", ".git", "gothic_outputs.json", "go.work", "go.work.sum", "node_modules", "optimize"}
+
+// isBuildContextSkip reports whether a top-level entry name is excluded from
+// the Docker build context, including .env.* secret variants.
+func isBuildContextSkip(top string) bool {
+	for _, skip := range buildContextSkipDirs {
+		if top == skip {
+			return true
+		}
+	}
+	return strings.HasPrefix(top, ".env.")
+}
 
 // DockerEngine builds the Gothic Lambda image and pushes it to ECR.
 type DockerEngine struct {
@@ -134,13 +146,11 @@ func buildTarContext(projectRoot string, dockerfile []byte) (*bytes.Buffer, erro
 		relSlash := filepath.ToSlash(rel)
 		// Skip excluded directories entirely.
 		top := strings.SplitN(relSlash, "/", 2)[0]
-		for _, skip := range buildContextSkipDirs {
-			if top == skip {
-				if d.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
+		if isBuildContextSkip(top) {
+			if d.IsDir() {
+				return filepath.SkipDir
 			}
+			return nil
 		}
 		if d.IsDir() {
 			return nil

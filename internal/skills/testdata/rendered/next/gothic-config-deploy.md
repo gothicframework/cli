@@ -48,6 +48,8 @@ var Config = gothic.Config{
             RedisTLS:          true, // ElastiCache / Upstash / any TLS Redis
             Compression:       true,
             CompressionMethod: gothic.BROTLI,
+            // MaxBytes: 0, // 0 = auto (10% of available memory/disk); >0 explicit; <0 unbounded
+            // MaxEntries: 0, // optional entry-count cap (>0) on IN_MEMORY/LOCAL_FILES
         },
     },
     // Deploy: &gothic.DeployConfig{...} (see Deploy below)
@@ -61,7 +63,7 @@ var Config = gothic.Config{
 | `CacheStrategy` | `CacheType` | `CACHE_CONTROL_HEADERS` | Production cache backend |
 | `LocalDevelopmentCache` | `CacheType` | `IN_MEMORY` | Dev cache (GOTHIC_MODE=dev) |
 | `ServeStaticFiles` | `StaticFilesMode` | `CDN` | Where `/public/*` is served from |
-| `CacheConfig` | `*CacheConfig` | `nil` | Redis/files/compression settings |
+| `CacheConfig` | `*CacheConfig` | `nil` | Redis/files/compression/budget settings |
 
 The zero value is the sensible default, so `Runtime` may be omitted entirely.
 
@@ -79,10 +81,25 @@ Top-level knobs beyond `Runtime`/`Deploy` (all optional):
 headers, production default), `IN_MEMORY` (`sync.Map`, cleared on restart),
 `REDIS` (multi-instance production; auto-falls back to IN_MEMORY with a
 warning if the connection fails at startup), `LOCAL_FILES` (`.gothic-cache/`
-on disk). `CacheConfig` fields beyond Redis: `MaxEntries` bounds the
-IN_MEMORY store (LRU eviction; a high-cardinality ISR site should run
-REDIS with `maxmemory` + `allkeys-lru` instead of an unbounded local
-store), and `CacheFilesPath` sets the `LOCAL_FILES` store directory.
+on disk). `CacheConfig` fields beyond Redis:
+
+- `MaxBytes` (`int64`): the primary byte budget for `IN_MEMORY` and
+  `LOCAL_FILES`. `> 0` is an explicit byte limit; `0` (also nil config or
+  omitted) selects an automatic budget of 10% of the available resource —
+  container memory limit or physical RAM for `IN_MEMORY`, free disk space for
+  `LOCAL_FILES` — with a 32 MiB fallback when detection fails; `< 0` disables
+  the byte bound (unbounded).
+- `MaxEntries` (`int`): an optional secondary entry-count cap (`> 0`) for
+  `IN_MEMORY` and `LOCAL_FILES`; zero or negative applies no count cap. Both
+  bounds evict least-recently-used entries; `LOCAL_FILES` also trims
+  existing cache files at startup to fit. Entries larger than an active byte
+  budget are not stored.
+- `CacheFilesPath` sets the `LOCAL_FILES` store directory (default
+  `.gothic-cache`).
+
+`REDIS` ignores both `MaxBytes` and `MaxEntries`: Redis manages its own memory
+with `maxmemory` + `allkeys-lru`. A high-cardinality ISR site should run
+REDIS rather than relying on a large local cache.
 
 `ServeStaticFiles`: `CDN` (the provider's storage serves `/public/*`; dev
 still disk-serves), `DISK` (serve `./public` from disk everywhere),
@@ -414,7 +431,7 @@ Two serving profiles exist under `Deploy.Providers.GCP.Serving`:
   its embedded FS (EMBEDDED). No bucket exists: the stack is just the
   service + the allUsers invoker, the deploy skips asset sync, and it warns
   that the cache is per instance (hint: bound it with
-  `Runtime.CacheConfig.MaxEntries`).
+  `Runtime.CacheConfig.MaxBytes`, or an explicit `MaxEntries` count cap).
 - **CDN profile:** a private **GCS** bucket (STANDARD) holds the assets;
   the app streams them on `/public/*` (content-negotiated br/gzip,
   immutable caching for every asset under its stamped URL,
@@ -714,7 +731,7 @@ you run it under your own supervisor of choice.
 | Deploy lands on AWS unexpectedly | `Target` omitted: AWS is the enum zero value | Set the selector explicitly |
 | Config load error: `AWS deploys cache at the CDN layer (CloudFront) only ...` | Any `CacheStrategy` but `CACHE_CONTROL_HEADERS` on AWS | AWS caches at CloudFront only: keep `gothic.CACHE_CONTROL_HEADERS` |
 | Config load error: `gothic.REDIS has no wired in-cloud home on GCP ...` | `REDIS` on GCP (no Memorystore/external Redis is provisioned) | `Serving gothic.GCPCDNWithLoadBalancer` + `CACHE_CONTROL_HEADERS` for edge caching, or basic + `IN_MEMORY` |
-| Config load error: `GCP Cloud Run basic serving caches per instance with gothic.IN_MEMORY ...` | A centralized `CacheStrategy` on the basic profile | The basic cache is per instance: `gothic.IN_MEMORY` (bound it with `CacheConfig.MaxEntries`) |
+| Config load error: `GCP Cloud Run basic serving caches per instance with gothic.IN_MEMORY ...` | A centralized `CacheStrategy` on the basic profile | The basic cache is per instance: `gothic.IN_MEMORY` (bound it with `CacheConfig.MaxBytes` or `CacheConfig.MaxEntries`) |
 | Config load error: `ServeStaticFiles gothic.CDN contradicts Serving gothic.GCPCloudRunBasic` | CDN statics with no CDN in front of the container | `gothic.DISK` or `gothic.EMBEDDED` on the basic profile |
 | Config load error: `Serving gothic.GCPCDNWithLoadBalancer caches at the Cloud CDN edge ...` | `CacheStrategy` is not `CACHE_CONTROL_HEADERS` on the CDN profile | The origin's headers drive the edge: keep `gothic.CACHE_CONTROL_HEADERS` |
 | Config load error: `ServeStaticFiles gothic.DISK contradicts Serving gothic.GCPCDNWithLoadBalancer` (or EMBEDDED) | Container-file serving on the CDN profile | `gothic.CDN` statics: the private bucket streams `/public/*` |

@@ -1,9 +1,9 @@
 // console.go — page-console retention for the managed browser.
 //
-// Every launch subscribes the kept-alive tab to Runtime.consoleAPICalled and
-// retains the error and warning messages in a bounded ring, so the audit's
-// console-errors plane and the logs tool can report what the page's
-// JavaScript said after the fact. The ring is session history, not
+// Every page launch subscribes that session's tab to Runtime.consoleAPICalled
+// and retains the error and warning messages in a bounded ring, so the
+// audit's console-errors plane and the logs tool can report what the page's
+// JavaScript said after the fact. The ring is per-session history, not
 // per-browser state: it survives idle closes and headless toggles, and only
 // the subscription is re-armed per launch.
 package browser
@@ -17,7 +17,7 @@ import (
 	"github.com/go-rod/rod/lib/proto"
 )
 
-// ConsoleEntry is one retained console message from the managed page.
+// ConsoleEntry is one retained console message from a page.
 type ConsoleEntry struct {
 	Type string `json:"type"` // "error" or "warning"
 	Text string `json:"text"`
@@ -33,45 +33,52 @@ type ConsoleEntry struct {
 // grow the ring.
 const consoleRingCap = 200
 
-// Console returns the retained console messages, newest first. last <= 0
-// returns the whole ring (at most consoleRingCap entries).
-func (m *Manager) Console(last int) []ConsoleEntry {
-	m.consoleMu.Lock()
-	defer m.consoleMu.Unlock()
-	n := len(m.console)
+// Console returns the session page's retained console messages, newest first.
+// last <= 0 returns the whole ring (at most consoleRingCap entries).
+func (s *Session) Console(last int) []ConsoleEntry {
+	ps := s.ps
+	ps.consoleMu.Lock()
+	defer ps.consoleMu.Unlock()
+	n := len(ps.console)
 	if last > 0 && last < n {
 		n = last
 	}
 	out := make([]ConsoleEntry, n)
 	for i := 0; i < n; i++ {
-		out[i] = m.console[len(m.console)-n+i]
+		out[i] = ps.console[len(ps.console)-n+i]
 	}
 	return out
 }
 
-// appendConsole retains one message in the ring (oldest dropped past the cap).
-func (m *Manager) appendConsole(e ConsoleEntry) {
-	m.consoleMu.Lock()
-	defer m.consoleMu.Unlock()
-	m.console = append(m.console, e)
-	if len(m.console) > consoleRingCap {
-		m.console = m.console[len(m.console)-consoleRingCap:]
+// Console returns the default session page's retained console messages.
+func (m *Manager) Console(last int) []ConsoleEntry {
+	return m.defaultPage().Console(last)
+}
+
+// appendConsole retains one message in the page's ring (oldest dropped past
+// the cap).
+func (ps *pageSession) appendConsole(e ConsoleEntry) {
+	ps.consoleMu.Lock()
+	defer ps.consoleMu.Unlock()
+	ps.console = append(ps.console, e)
+	if len(ps.console) > consoleRingCap {
+		ps.console = ps.console[len(ps.console)-consoleRingCap:]
 	}
 }
 
 // subscribeConsole arms the per-launch console subscription on the page:
-// every error/warning the page's console emits is retained in the ring.
-// rod only starts delivering events once the wait func eachEvent returns is
-// run, so the delivery loop goes in its own goroutine. The loop ends by
-// itself when the browser tears down: the CDP connection close propagates
-// through rod's event channel, and eachEvent's own cleanup disables the
-// Runtime domain again.
-func (m *Manager) subscribeConsole(page *rod.Page) {
+// every error/warning the page's console emits is retained in this session's
+// ring. rod only starts delivering events once the wait func eachEvent
+// returns is run, so the delivery loop goes in its own goroutine. The loop
+// ends by itself when the browser tears down: the CDP connection close
+// propagates through rod's event channel, and eachEvent's own cleanup
+// disables the Runtime domain again.
+func (ps *pageSession) subscribeConsole(page *rod.Page) {
 	wait := page.EachEvent(func(e *proto.RuntimeConsoleAPICalled) {
 		if e.Type != proto.RuntimeConsoleAPICalledTypeError && e.Type != proto.RuntimeConsoleAPICalledTypeWarning {
 			return
 		}
-		m.appendConsole(ConsoleEntry{
+		ps.appendConsole(ConsoleEntry{
 			Type:        string(e.Type),
 			Text:        consoleArgsText(e.Args),
 			TimestampMs: int64(e.Timestamp * 1000),

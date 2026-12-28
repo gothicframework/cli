@@ -107,7 +107,26 @@ func testManager(t *testing.T, opts Options) *Manager {
 	t.Helper()
 	opts.AllowDownload = false
 	if opts.UserDataDir == "" {
-		opts.UserDataDir = t.TempDir()
+		dir, err := os.MkdirTemp("", "gothic-browser-test-")
+		if err != nil {
+			t.Fatalf("create browser profile temp dir: %v", err)
+		}
+		opts.UserDataDir = dir
+		// Chrome can still be flushing profile files for a moment after the
+		// browser process closes; retry the temp-dir cleanup instead of
+		// failing the test on a transient "directory not empty".
+		t.Cleanup(func() {
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				if err := os.RemoveAll(dir); err == nil {
+					return
+				}
+				if time.Now().After(deadline) {
+					return
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+		})
 	}
 	if opts.IdleAfter == 0 {
 		opts.IdleAfter = 500 * time.Millisecond
@@ -409,7 +428,7 @@ func TestViewportHeadfulSizesWindow(t *testing.T) {
 	if err := m.SetViewport(640, 600, false); err != nil {
 		t.Fatalf("SetViewport(640, 600): %v", err)
 	}
-	dims := innerDims(t, m.page)
+	dims := innerDims(t, mainPage(t, m))
 	widthDiff := abs(dims[0] - 640)
 	heightDiff := abs(dims[1] - 600)
 	if widthDiff > 2 {
@@ -424,7 +443,7 @@ func TestViewportHeadfulSizesWindow(t *testing.T) {
 	if err := m.SetViewport(780, 1024, false); err != nil {
 		t.Fatalf("SetViewport(780, 1024): %v", err)
 	}
-	dims = innerDims(t, m.page)
+	dims = innerDims(t, mainPage(t, m))
 	widthDiff = abs(dims[0] - 780)
 	heightDiff = abs(dims[1] - 1024)
 	if widthDiff > 2 {
@@ -439,7 +458,7 @@ func TestViewportHeadfulSizesWindow(t *testing.T) {
 	if err := m.ClearViewport(); err != nil {
 		t.Fatalf("ClearViewport: %v", err)
 	}
-	dims = innerDims(t, m.page)
+	dims = innerDims(t, mainPage(t, m))
 	// The browser should have restored its own viewport; innerWidth >= 400
 	// proves the page did not remain at the pinned 400.
 	if dims[0] < 400 {
@@ -472,7 +491,7 @@ func TestViewportHeadlessNoResize(t *testing.T) {
 	if err := m.SetViewport(375, 667, true); err != nil {
 		t.Fatalf("SetViewport headless: %v", err)
 	}
-	if m.page == nil {
+	if mainPage(t, m) == nil {
 		t.Fatal("headless page should not be nil after SetViewport")
 	}
 	if !m.Running() {
@@ -531,14 +550,14 @@ func TestUserResizeDropsViewportPin(t *testing.T) {
 		t.Fatalf("SetViewport(500, 380): %v", err)
 	}
 	// With no external resize, several watcher ticks leave the pin armed.
-	time.Sleep(3 * m.pinResizePoll())
-	if m.pinned == nil {
+	time.Sleep(3 * mainPinPoll(m))
+	if mainPinned(m) == nil {
 		t.Fatal("pin dropped without any window resize")
 	}
 
 	// Let the watcher's settle window pass so a real maintainer-style drag
 	// is treated as user action, not as baseline adoption.
-	time.Sleep(8 * m.pinResizePoll())
+	time.Sleep(8 * mainPinPoll(m))
 
 	// The maintainer stretches/restores the window by hand: a CDP bounds set
 	// to a different geometry is exactly what a drag or snap produces.
@@ -562,26 +581,26 @@ func TestUserResizeDropsViewportPin(t *testing.T) {
 	// The watcher notices and lifts the emulation.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if m.pinned == nil {
+		if mainPinned(m) == nil {
 			break
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
-	if m.pinned != nil {
+	if mainPinned(m) != nil {
 		t.Fatal("pin still armed after the maintainer's manual resize")
 	}
 
 	// Contract asserts (robust across scaled displays and WM quirks):
 	// the pin is gone, the page no longer reports the frozen emulated canvas,
 	// and the window is not stuck maximized — the maintainer's geometry stands.
-	dims := innerDims(t, m.page)
+	dims := innerDims(t, mainPage(t, m))
 	if d := abs(dims[0] - 500); d < 3 {
 		t.Errorf("after manual resize innerWidth = %g, still the frozen emulated 500", dims[0])
 	}
 	if d := abs(dims[1] - 380); d < 3 {
 		t.Errorf("after manual resize innerHeight = %g, still the frozen emulated 380", dims[1])
 	}
-	info, err = (proto.BrowserGetWindowForTarget{}).Call(m.page)
+	info, err = (proto.BrowserGetWindowForTarget{}).Call(mainPage(t, m))
 	if err != nil {
 		t.Fatalf("GetWindowForTarget after clear: %v", err)
 	}
@@ -623,8 +642,8 @@ func TestViewportPinTouchesNothingWhenIdle(t *testing.T) {
 		t.Fatalf("bounds before: %v", err)
 	}
 	for i := 0; i < 6; i++ { // ~6 watcher ticks
-		time.Sleep(m.pinResizePoll() * 2)
-		after, err := (proto.BrowserGetWindowForTarget{}).Call(m.page)
+		time.Sleep(mainPinPoll(m) * 2)
+		after, err := (proto.BrowserGetWindowForTarget{}).Call(mainPage(t, m))
 		if err != nil {
 			t.Fatalf("bounds after tick %d: %v", i, err)
 		}
@@ -664,7 +683,7 @@ func TestMobilePinHeadfulFillsWindow(t *testing.T) {
 	// emulated layout viewport, not the surface — the screenshot is the truth.
 	pageCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	png, err := m.page.Context(pageCtx).Screenshot(false, nil)
+	png, err := mainPage(t, m).Context(pageCtx).Screenshot(false, nil)
 	if err != nil {
 		t.Fatalf("screenshot: %v", err)
 	}
@@ -676,7 +695,7 @@ func TestMobilePinHeadfulFillsWindow(t *testing.T) {
 
 	// Window: normal state, and at least as wide as the canvas (a narrower
 	// window would clip; a much wider one would leave a dead strip).
-	info, err := (proto.BrowserGetWindowForTarget{}).Call(m.page)
+	info, err := (proto.BrowserGetWindowForTarget{}).Call(mainPage(t, m))
 	if err != nil {
 		t.Fatalf("GetWindowForTarget: %v", err)
 	}
@@ -721,14 +740,14 @@ func TestViewportPinSweep(t *testing.T) {
 		if err := m.SetViewport(width, height, false); err != nil {
 			t.Fatalf("SetViewport(%d, %d): %v", width, height, err)
 		}
-		dims := innerDims(t, m.page)
+		dims := innerDims(t, mainPage(t, m))
 		if d := abs(dims[0] - float64(width)); d > 2 {
 			t.Errorf("pin %dx%d: inner width = %g (drift %g) — canvas frozen, not mirroring", width, height, dims[0], d)
 		}
 		if d := abs(dims[1] - float64(height)); d > 2 {
 			t.Errorf("pin %dx%d: inner height = %g (drift %g)", width, height, dims[1], d)
 		}
-		info, err := (proto.BrowserGetWindowForTarget{}).Call(m.page)
+		info, err := (proto.BrowserGetWindowForTarget{}).Call(mainPage(t, m))
 		if err != nil {
 			t.Fatalf("bounds read at %dx%d: %v", width, height, err)
 		}
@@ -744,7 +763,7 @@ func TestViewportPinSweep(t *testing.T) {
 	if err := m.ClearViewport(); err != nil {
 		t.Fatalf("ClearViewport: %v", err)
 	}
-	info, err := (proto.BrowserGetWindowForTarget{}).Call(m.page)
+	info, err := (proto.BrowserGetWindowForTarget{}).Call(mainPage(t, m))
 	if err != nil {
 		t.Fatalf("bounds read after clear: %v", err)
 	}
@@ -784,7 +803,7 @@ func TestViewportHeadlessEmulationSweep(t *testing.T) {
 		if err := m.SetViewport(width, height, false); err != nil {
 			t.Fatalf("SetViewport(%d, %d): %v", width, height, err)
 		}
-		dims := innerDims(t, m.page)
+		dims := innerDims(t, mainPage(t, m))
 		if d := abs(dims[0] - float64(width)); d > 2 {
 			t.Errorf("pin %dx%d: emulated width = %g (drift %g)", width, height, dims[0], d)
 		}
@@ -798,12 +817,42 @@ func TestViewportHeadlessEmulationSweep(t *testing.T) {
 	}
 }
 
-// pageLockedSafe returns the running page for a test, launching if needed —
-// the test-side seam over pageLocked (tests run in-package and hold no mu).
+// pageLockedSafe returns the default session's running page for a test,
+// launching if needed.
 func (m *Manager) pageLockedSafe() (*rod.Page, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.pageLocked()
+	ps := m.defaultPage().ps
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return ps.ensurePageLocked(false)
+}
+
+// mainSession returns the default page session's internal state.
+func mainSession(m *Manager) *pageSession { return m.defaultPage().ps }
+
+// mainPage returns the default session's live page for a test.
+func mainPage(t *testing.T, m *Manager) *rod.Page {
+	t.Helper()
+	ps := mainSession(m)
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	page, err := ps.ensurePageLocked(false)
+	if err != nil {
+		t.Fatalf("default page: %v", err)
+	}
+	return page
+}
+
+// mainPinned returns the default session's viewport pin under its lock.
+func mainPinned(m *Manager) *proto.EmulationSetDeviceMetricsOverride {
+	ps := mainSession(m)
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return ps.pinned
+}
+
+// mainPinPoll reads the default session's pinned-viewport poll interval.
+func mainPinPoll(m *Manager) time.Duration {
+	return mainSession(m).pinResizePoll()
 }
 
 // settleNormalWindow unmaximizes the window and gives the window manager time

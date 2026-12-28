@@ -114,35 +114,48 @@ type StillResult struct {
 	Scroll       [2]float64 `json:"scroll"`
 }
 
+// artifactDir returns the session's artifact directory: the historical
+// DefaultCaptureDir for the default session, a page-scoped subdirectory for
+// named agent pages so parallel captures and takes never overwrite each
+// other's files.
+func (ps *pageSession) artifactDir() string {
+	if ps.isDefault {
+		return DefaultCaptureDir
+	}
+	return filepath.Join(DefaultCaptureDir, "pages", ps.key)
+}
+
 // CaptureStill navigates (optionally) and screenshots the compositor once per
 // requested viewport width, writing <png> and a DOM manifest next to it.
 // The manifest is produced by ONE page.Eval and matches the shape
 // cli/internal/pagemap consumes; it additionally carries the URL and the
-// viewport size (extra keys pagemap ignores).
-func (m *Manager) CaptureStill(ctx context.Context, opts StillOptions) ([]StillResult, error) {
+// viewport size (extra keys pagemap ignores). Parallel sessions capture
+// independently; only calls on the same session serialize.
+func (s *Session) CaptureStill(ctx context.Context, opts StillOptions) ([]StillResult, error) {
+	ps := s.ps
 	dir := opts.Dir
 	if dir == "" {
-		dir = DefaultCaptureDir
+		dir = ps.artifactDir()
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create capture dir %s: %w", dir, err)
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	page, err := m.pageLocked()
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	page, err := ps.ensurePageLocked(opts.URL == "")
 	if err != nil {
 		return nil, err
 	}
 	if ctx == nil {
-		ctx = m.sessionCtx
+		ctx = ps.m.sessionCtx
 	}
 
 	if opts.URL != "" {
-		if err := m.checkURL(opts.URL); err != nil {
+		if err := ps.m.checkURL(opts.URL); err != nil {
 			return nil, err
 		}
-		if err := m.gotoLocked(page, opts.URL); err != nil {
+		if err := ps.gotoLocked(page, opts.URL); err != nil {
 			return nil, err
 		}
 	}
@@ -161,7 +174,7 @@ func (m *Manager) CaptureStill(ctx context.Context, opts StillOptions) ([]StillR
 
 	var out []StillResult
 	for _, w := range widths {
-		res, err := m.captureStillWidth(ctx, page, dir, int(w), int(base[1]), hasBase, baseOverride)
+		res, err := captureStillWidth(ctx, page, dir, int(w), int(base[1]), hasBase, baseOverride)
 		if err != nil {
 			_ = restoreViewport(page, hasBase, baseOverride)
 			return out, fmt.Errorf("capture still at width %d: %w", w, err)
@@ -171,8 +184,13 @@ func (m *Manager) CaptureStill(ctx context.Context, opts StillOptions) ([]StillR
 
 	// Restore whatever the viewport was before the stills.
 	_ = restoreViewport(page, hasBase, baseOverride)
-	m.armIdleLocked()
+	ps.m.armIdle()
 	return out, nil
+}
+
+// CaptureStill captures stills on the default session.
+func (m *Manager) CaptureStill(ctx context.Context, opts StillOptions) ([]StillResult, error) {
+	return m.defaultPage().CaptureStill(ctx, opts)
 }
 
 // restoreViewport re-pins the caller's prior CDP device-metrics override
@@ -188,10 +206,10 @@ func restoreViewport(page *rod.Page, hasBase bool, base proto.EmulationSetDevice
 }
 
 // captureStillWidth takes one screenshot at one viewport width. Callers hold
-// m.mu. The caller's ctx bounds the whole capture; the restore below always
-// runs even on failure, so a mid-capture error cannot clear the manager's
-// pinned viewport (it is only re-applied on relaunch).
-func (m *Manager) captureStillWidth(ctx context.Context, page *rod.Page, dir string, width, height int, hasBase bool, baseOverride proto.EmulationSetDeviceMetricsOverride) (*StillResult, error) {
+// the session's mutex. The caller's ctx bounds the whole capture; the restore
+// below always runs even on failure, so a mid-capture error cannot clear the
+// session's pinned viewport (it is only re-applied on relaunch).
+func captureStillWidth(ctx context.Context, page *rod.Page, dir string, width, height int, hasBase bool, baseOverride proto.EmulationSetDeviceMetricsOverride) (*StillResult, error) {
 	p := page.Context(ctx)
 	if width > 0 {
 		set := proto.EmulationSetDeviceMetricsOverride{
@@ -467,6 +485,7 @@ type Take struct {
 	ID        string
 	Dir       string
 	mgr       *Manager
+	owner     *pageSession
 	startURL  string
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -484,42 +503,47 @@ type stopRequest struct {
 	warning string
 }
 
-// takeRegistry tracks each manager's active take (capture.go cannot add
-// fields to Manager's struct in browser.go, so the association lives here).
+// takeRegistry tracks each page session's active take (one take per page;
+// different pages can record concurrently).
 var takeRegistry = struct {
 	mu  sync.Mutex
-	byM map[*Manager]*Take
-}{byM: map[*Manager]*Take{}}
+	byS map[*pageSession]*Take
+}{byS: map[*pageSession]*Take{}}
 
-func activeTakeFor(m *Manager) *Take {
+func activeTakeFor(ps *pageSession) *Take {
 	takeRegistry.mu.Lock()
 	defer takeRegistry.mu.Unlock()
-	return takeRegistry.byM[m]
+	return takeRegistry.byS[ps]
 }
 
-func setActiveTake(m *Manager, t *Take) {
+func setActiveTake(ps *pageSession, t *Take) {
 	takeRegistry.mu.Lock()
 	defer takeRegistry.mu.Unlock()
 	if t == nil {
-		delete(takeRegistry.byM, m)
+		delete(takeRegistry.byS, ps)
 	} else {
-		takeRegistry.byM[m] = t
+		takeRegistry.byS[ps] = t
 	}
 }
 
 // clearActiveTake removes the registry entry only when it still points at t,
 // so a late finalizer can never evict a newer take's registration.
-func clearActiveTake(m *Manager, t *Take) {
+func clearActiveTake(ps *pageSession, t *Take) {
 	takeRegistry.mu.Lock()
 	defer takeRegistry.mu.Unlock()
-	if takeRegistry.byM[m] == t {
-		delete(takeRegistry.byM, m)
+	if takeRegistry.byS[ps] == t {
+		delete(takeRegistry.byS, ps)
 	}
 }
 
-// ActiveTake returns the manager's currently recording take, or nil.
+// ActiveTake returns this session's currently recording take, or nil.
+func (s *Session) ActiveTake() *Take {
+	return activeTakeFor(s.ps)
+}
+
+// ActiveTake returns the default session's currently recording take, or nil.
 func (m *Manager) ActiveTake() *Take {
-	return activeTakeFor(m)
+	return m.defaultPage().ActiveTake()
 }
 
 // newTakeID is a sortable, collision-safe id: timestamp + 4 random hex chars.
@@ -529,11 +553,13 @@ func newTakeID() string {
 	return time.Now().Format("20060102-150405") + "-" + hex.EncodeToString(rnd[:])
 }
 
-// StartRecording begins a screencast take. A take already running is closed
-// automatically (its manifest keeps a warning), which is the double-start
-// valve. The take cleans up after itself when the dev session context ends or
-// the browser closes — a take can never outlive its manager.
-func (m *Manager) StartRecording(opts RecordOptions) (*Take, error) {
+// StartRecording begins a screencast take on this session's page. A take
+// already running on the same page is closed automatically (its manifest
+// keeps a warning), which is the double-start valve; a take on another page
+// is untouched. The take cleans up after itself when the dev session context
+// ends or the browser closes — a take can never outlive its manager.
+func (s *Session) StartRecording(opts RecordOptions) (*Take, error) {
+	ps := s.ps
 	if opts.MaxDuration <= 0 {
 		opts.MaxDuration = DefaultRecordMaxDuration
 	}
@@ -545,22 +571,22 @@ func (m *Manager) StartRecording(opts RecordOptions) (*Take, error) {
 	}
 	base := opts.BaseDir
 	if base == "" {
-		base = DefaultCaptureDir
+		base = ps.artifactDir()
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
 
-	// Double-start valve: close the previous take with a warning first, so
-	// its screencast teardown cannot race the new one.
-	if prev := activeTakeFor(m); prev != nil {
+	// Double-start valve: close the previous take on this page with a warning
+	// first, so its screencast teardown cannot race the new one.
+	if prev := activeTakeFor(ps); prev != nil {
 		prev.shutdown(stopRequest{
 			reason:  endReasonStopped,
 			warning: "closed automatically: a new recording started",
 		}, 5*time.Second)
 	}
 
-	page, err := m.pageLocked()
+	page, err := ps.ensurePageLocked(true)
 	if err != nil {
 		return nil, err
 	}
@@ -576,7 +602,7 @@ func (m *Manager) StartRecording(opts RecordOptions) (*Take, error) {
 		pageURL = res.Value.Str()
 	}
 
-	ctx, cancel := context.WithCancel(m.sessionCtx)
+	ctx, cancel := context.WithCancel(ps.m.sessionCtx)
 	maxW, maxH := opts.MaxWidth, opts.MaxHeight
 	start := proto.PageStartScreencast{
 		Format:    proto.PageStartScreencastFormatJpeg,
@@ -599,7 +625,8 @@ func (m *Manager) StartRecording(opts RecordOptions) (*Take, error) {
 	t := &Take{
 		ID:        "rec_" + id,
 		Dir:       dir,
-		mgr:       m,
+		mgr:       ps.m,
+		owner:     ps,
 		startURL:  pageURL,
 		startedAt: time.Now(),
 		opts:      opts,
@@ -607,10 +634,16 @@ func (m *Manager) StartRecording(opts RecordOptions) (*Take, error) {
 		done:      make(chan struct{}),
 	}
 	t.ctx, t.cancel = ctx, cancel
-	setActiveTake(m, t)
+	setActiveTake(ps, t)
+	ps.m.armIdle()
 
 	go t.run(page)
 	return t, nil
+}
+
+// StartRecording begins a take on the default session.
+func (m *Manager) StartRecording(opts RecordOptions) (*Take, error) {
+	return m.defaultPage().StartRecording(opts)
 }
 
 // Stop finalizes the take and returns its timeline manifest. With discard,
@@ -663,7 +696,7 @@ func (t *Take) shutdown(req stopRequest, within time.Duration) {
 // away mid-take the pump channel closes and the take finalizes.
 func (t *Take) run(page *rod.Page) {
 	defer close(t.done)
-	defer clearActiveTake(t.mgr, t)
+	defer clearActiveTake(t.owner, t)
 	defer t.cancel() // release the take's context either way
 
 	ctx, cancel := context.WithTimeout(t.ctx, t.opts.MaxDuration)

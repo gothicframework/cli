@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"time"
 
 	"{{.GoModName}}/src/routes"
 	"github.com/gothicframework/middlewares"
@@ -33,5 +34,13 @@ func {{.MainServerFunctionName}} {
 	if os.Getenv("GOTHIC_MODE") != "dev" {
 		slog.Info("application running", "port", port)
 	}
-	log.Fatal(http.ListenAndServe(port, router))
+	// ReadHeaderTimeout bounds slow-header clients; WriteTimeout is left unset
+	// so SSE and streaming responses are never cut off.
+	server := &http.Server{
+		Addr:              port,
+		Handler:           router,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	log.Fatal(server.ListenAndServe())
 }

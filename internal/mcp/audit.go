@@ -46,6 +46,7 @@ const perfSettle = 1500 * time.Millisecond
 const axeRunBudget = 8 * time.Second
 
 type auditIn struct {
+	Page          string `json:"page,omitempty" jsonschema:"optional page label for an isolated parallel page (omit = this MCP connection's own page)"`
 	URL           string `json:"url,omitempty" jsonschema:"navigate here first (optional; default = the tab's current page)"`
 	IncludeA11y   bool   `json:"include_a11y,omitempty" jsonschema:"run the axe accessibility pass (the slowest part)"`
 	IncludeVitals bool   `json:"include_vitals,omitempty" jsonschema:"collect the buffered web-vitals metrics (needs ~1.5s of settle)"`
@@ -69,12 +70,12 @@ type auditOut struct {
 	Findings []auditFinding `json:"findings"`
 }
 
-func (s *surface) auditTool(ctx context.Context, _ *mcp.CallToolRequest, in auditIn) (*mcp.CallToolResult, auditOut, error) {
+func (s *surface) auditTool(ctx context.Context, req *mcp.CallToolRequest, in auditIn) (*mcp.CallToolResult, auditOut, error) {
 	c, err := s.currentCap()
 	if err != nil {
 		return nil, auditOut{}, err
 	}
-	b, err := c.needBrowser()
+	b, _, err := pageBrowser(c, req, in.Page)
 	if err != nil {
 		return nil, auditOut{}, err
 	}

@@ -221,3 +221,40 @@ func TestBuildTarContextExcludesSkipDirsAndFiles(t *testing.T) {
 		t.Error("tar archive contains contents of excluded .env file")
 	}
 }
+
+func TestBuildTarContextExcludesEnvVariants(t *testing.T) {
+	projectRoot := t.TempDir()
+
+	const marker = "ENV_VARIANT_SECRET=do-not-ship"
+	if err := os.WriteFile(filepath.Join(projectRoot, ".env.local"), []byte(marker), 0o644); err != nil {
+		t.Fatalf("write .env.local: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(projectRoot, ".env.production"), []byte("PROD_SECRET=also-hidden"), 0o644); err != nil {
+		t.Fatalf("write .env.production: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(projectRoot, "keep.go"), []byte("package main"), 0o644); err != nil {
+		t.Fatalf("write keep.go: %v", err)
+	}
+
+	buf, err := buildTarContext(projectRoot, []byte("FROM scratch\n"))
+	if err != nil {
+		t.Fatalf("buildTarContext: %v", err)
+	}
+	tarBytes := buf.Bytes()
+
+	if got := tarEntry(t, tarBytes, ".env.local"); got != nil {
+		t.Errorf(".env.local must be excluded from the tar archive, got %q", got)
+	}
+	if got := tarEntry(t, tarBytes, ".env.production"); got != nil {
+		t.Errorf(".env.production must be excluded from the tar archive, got %q", got)
+	}
+	if bytes.Contains(tarBytes, []byte(marker)) {
+		t.Error("tar archive contains contents of excluded .env.local file")
+	}
+	if bytes.Contains(tarBytes, []byte("PROD_SECRET=also-hidden")) {
+		t.Error("tar archive contains contents of excluded .env.production file")
+	}
+	if got := tarEntry(t, tarBytes, "keep.go"); got == nil {
+		t.Error("expected keep.go to remain in the tar archive")
+	}
+}

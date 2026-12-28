@@ -9,8 +9,8 @@ work is keeping that truth crawlable, fast and well-described.
 
 - **Server-rendered truth**: keep the page's key content in the templ body;
   it is in the first HTML response, no hydration required.
-- **Route types are the crawlability dial**: public, indexable pages are
-  `STATIC` (best: CDN-delivered, cache-headers perfect for crawlers) or `ISR`
+- **Route types are the crawlability dial**: set `Type` explicitly on every
+  route. Public, indexable pages are `STATIC` (best: CDN-delivered, cache-headers perfect for crawlers) or `ISR`
   (fresh-enough public data). `DYNAMIC` pages render per request and send
   `no-store` (right for accounts and search results, not for the pages you
   want ranked). The cache trap applies: no per-request middleware on

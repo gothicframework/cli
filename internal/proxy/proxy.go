@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -116,13 +117,63 @@ func busVerboseLine(rec busRecord) string {
 		output.Tag("Observed"), rec["dir"], rec["event"], rec["topic"], rec["field"], rec["payload"])
 }
 
+// originMatchesHost reports whether an Origin header targets the same host and
+// port as the request Host. The scheme defaults fill an absent port, and host
+// comparison is case-insensitive. An absent Origin is accepted so non-browser
+// callers (NotifyProxy, tests) keep working.
+func originMatchesHost(origin, requestHost string) bool {
+	origin = strings.TrimSpace(origin)
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	if u.User != nil || u.Host == "" {
+		return false
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	originHost, originPort, ok := splitHostHeader(u.Host)
+	if !ok {
+		return false
+	}
+	host, hostPort, ok := splitHostHeader(requestHost)
+	if !ok {
+		return false
+	}
+	if originHost != host {
+		return false
+	}
+	if originPort == "" {
+		originPort = defaultPort(scheme)
+	}
+	if hostPort == "" {
+		hostPort = defaultPort(scheme)
+	}
+	return originPort == hostPort
+}
+
+func defaultPort(scheme string) string {
+	if scheme == "https" {
+		return "443"
+	}
+	return "80"
+}
+
 // handleBusPOST ingests one batch. Body shape: {"records": [...]} (a bare
 // JSON array is accepted too — the dev contract is deliberately loose).
 // Same-origin only: the endpoint is loopback dev tooling, and a simple
 // cross-origin POST (text/plain content-type skips the CORS preflight) could
 // otherwise plant fabricated records in an agent's observation timeline.
 func (proxy *ProxyHelper) handleBusPOST(w http.ResponseWriter, r *http.Request) {
-	if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+	if !originMatchesHost(r.Header.Get("Origin"), r.Host) {
 		http.Error(w, "cross-origin bus post", http.StatusForbidden)
 		return
 	}
@@ -195,6 +246,111 @@ type ProxyHelper struct {
 	// trip). Unmatched paths (e.g. the app's /_gothicframework/trace) fall
 	// through to the app server as before.
 	DevHandlers map[string]http.Handler
+	// guard enforces the loopback Host allowlist. RunProxy enables it for the
+	// bound dev server; it stays nil for direct unit-test helpers that do not
+	// open a listener.
+	guard *hostGuard
+}
+
+// hostGuard rejects requests whose Host is not a loopback hostname or the
+// configured bind host. The dev proxy listens on loopback, but a malicious
+// website can DNS-rebind its own domain to 127.0.0.1 so Host and Origin agree;
+// an explicit Host allowlist is what blocks that rebinding.
+type hostGuard struct {
+	extra map[string]struct{}
+}
+
+func newHostGuard(bindHost string) *hostGuard {
+	g := &hostGuard{extra: make(map[string]struct{})}
+	if host := normalizeHostname(bindHost); host != "" {
+		g.extra[host] = struct{}{}
+	}
+	return g
+}
+
+func normalizeHostname(host string) string {
+	host = strings.TrimSpace(host)
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return strings.ToLower(host)
+}
+
+// splitHostHeader parses an HTTP Host value into a lowercased hostname and an
+// optional numeric port. Bracketed IPv6 and an absent port are accepted;
+// userinfo, paths, extra colons, and invalid ports are rejected.
+func splitHostHeader(hostHeader string) (host, port string, ok bool) {
+	hostHeader = strings.TrimSpace(hostHeader)
+	if hostHeader == "" || strings.ContainsAny(hostHeader, "/\\?#@ \t\r\n,") {
+		return "", "", false
+	}
+	if strings.HasPrefix(hostHeader, "[") {
+		end := strings.IndexByte(hostHeader, ']')
+		if end < 0 {
+			return "", "", false
+		}
+		host = hostHeader[1:end]
+		if ip := net.ParseIP(host); ip == nil || !strings.Contains(host, ":") {
+			return "", "", false
+		}
+		rest := hostHeader[end+1:]
+		if rest != "" {
+			if !strings.HasPrefix(rest, ":") || !validPort(rest[1:]) {
+				return "", "", false
+			}
+			port = rest[1:]
+		}
+	} else {
+		if strings.Count(hostHeader, ":") > 1 {
+			return "", "", false
+		}
+		if h, p, found := strings.Cut(hostHeader, ":"); found {
+			host, port = h, p
+			if !validPort(port) {
+				return "", "", false
+			}
+		} else {
+			host = hostHeader
+		}
+	}
+	if host == "" {
+		return "", "", false
+	}
+	return strings.ToLower(host), port, true
+}
+
+func validPort(port string) bool {
+	if port == "" {
+		return false
+	}
+	for _, c := range port {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+// allows reports whether the Host header names localhost, a loopback IP, or
+// the bind host the proxy was configured with.
+func (g *hostGuard) allows(hostHeader string) bool {
+	host, _, ok := splitHostHeader(hostHeader)
+	if !ok {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	if g != nil {
+		if _, ok := g.extra[host]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // RoundTripper with retries and capped exponential backoff. The delay ceiling
@@ -256,11 +412,18 @@ func (proxy *ProxyHelper) buildProxy(target *url.URL) {
 	proxy.p.ModifyResponse = proxy.modifyResponse
 }
 
+// enableHostGuard turns on the loopback Host allowlist for the given bind host.
+// RunProxy calls it for every bound dev server.
+func (proxy *ProxyHelper) enableHostGuard(bind string) {
+	proxy.guard = newHostGuard(bind)
+}
+
 // RunProxy configures and starts the proxy server with bind, port, and target
 func (proxy *ProxyHelper) RunProxy(bind string, port int, target *url.URL) error {
 	proxy.URL = fmt.Sprintf("http://%s:%d", bind, port)
 
 	proxy.buildProxy(target)
+	proxy.enableHostGuard(bind)
 
 	output.Println("%s %s -> %s", output.Tag("PROXY"), output.Link(proxy.URL), output.Link(fmt.Sprint(target)))
 
@@ -272,6 +435,10 @@ func (proxy *ProxyHelper) RunProxy(bind string, port int, target *url.URL) error
 
 // ServeHTTP handles internal routes and normal proxying
 func (proxy *ProxyHelper) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if proxy.guard != nil && !proxy.guard.allows(r.Host) {
+		http.Error(w, "forbidden host", http.StatusForbidden)
+		return
+	}
 	switch r.URL.Path {
 	case "/_gothicframework/reload/script.js":
 		w.Header().Add("Content-Type", "text/javascript")
@@ -292,6 +459,10 @@ func (proxy *ProxyHelper) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case http.MethodGet:
 			proxy.Sse.ServeHTTP(w, r)
 		case http.MethodPost:
+			if !originMatchesHost(r.Header.Get("Origin"), r.Host) {
+				http.Error(w, "cross-origin reload post", http.StatusForbidden)
+				return
+			}
 			proxy.Sse.Send("message", "reload")
 		default:
 			http.Error(w, "only GET or POST method allowed", http.StatusMethodNotAllowed)
@@ -385,8 +556,6 @@ func (s *sseHandler) Subscribers() int {
 }
 
 func (s *sseHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")

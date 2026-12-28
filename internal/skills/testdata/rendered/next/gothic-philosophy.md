@@ -91,7 +91,9 @@ that loads it.
 
 ## Built-in features to reach for
 
-- **Route cache ladder**: `STATIC` (CDN delivery), `ISR` (the cached
+- **Route cache ladder**: every `RouteConfig`/`ApiRouteConfig` sets `Type`
+  explicitly (`STATIC`, `ISR`, `DYNAMIC`; no implicit default). `STATIC`
+  (CDN delivery), `ISR` (the cached
   render serves everyone; after the TTL the next miss re-renders, and in
   headers mode the CDN's `stale-while-revalidate` refreshes in the
   background; shields the database from constant queries), `DYNAMIC`

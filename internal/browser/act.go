@@ -5,14 +5,15 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/input"
 	"github.com/go-rod/rod/lib/proto"
 )
 
-// Step is one scripted action primitive over the kept-alive page. Actions
-// address elements by CSS selector.
+// Step is one scripted action primitive over a session's kept-alive page.
+// Actions address elements by CSS selector.
 type Step struct {
 	// Action is one of: "goto", "click", "fill", "hover", "scroll", "key",
 	// "select". Unknown actions error.
@@ -29,14 +30,15 @@ type Step struct {
 	Value string
 }
 
-// Act runs steps in order over the single kept-alive page, launching the
-// browser first if needed. Each step is bounded by the step timeout and the
-// whole run by ctx. The first failure aborts the run and is reported with the
-// failing step's index and action.
-func (m *Manager) Act(ctx context.Context, steps []Step) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	page, err := m.pageLocked()
+// Act runs steps in order over this session's page, launching the browser
+// first if needed. Each step is bounded by the step timeout and the whole run
+// by ctx. The first failure aborts the run and is reported with the failing
+// step's index and action. Operations on other sessions are not blocked.
+func (s *Session) Act(ctx context.Context, steps []Step) error {
+	ps := s.ps
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	page, err := ps.ensurePageLocked(true)
 	if err != nil {
 		return err
 	}
@@ -44,32 +46,38 @@ func (m *Manager) Act(ctx context.Context, steps []Step) error {
 		if ctx.Err() != nil {
 			return fmt.Errorf("step %d (%s) aborted: %w", i, step.Action, ctx.Err())
 		}
-		if err := m.runStepLocked(page, step); err != nil {
+		if err := ps.runStepLocked(page, step); err != nil {
 			return fmt.Errorf("step %d (%s): %w", i, step.Action, err)
 		}
 	}
-	m.armIdleLocked()
+	ps.m.armIdle()
 	return nil
+}
+
+// Act runs steps on the default session.
+func (m *Manager) Act(ctx context.Context, steps []Step) error {
+	return m.defaultPage().Act(ctx, steps)
 }
 
 // runStepLocked executes one action primitive under a step-scoped timeout:
 // the query and the interaction share one context, so both together fit the
-// budget and neither outlives it. Callers hold m.mu.
-func (m *Manager) runStepLocked(page *rod.Page, step Step) error {
-	ctx, cancel := context.WithTimeout(m.sessionCtx, m.stepTimeout())
+// budget and neither outlives it. Callers hold ps.mu.
+func (ps *pageSession) runStepLocked(page *rod.Page, step Step) error {
+	ctx, cancel := context.WithTimeout(ps.m.sessionCtx, ps.m.stepTimeout())
 	defer cancel()
 	p := page.Context(ctx)
 
 	switch step.Action {
 	case "goto":
-		if err := m.checkURL(step.Value); err != nil {
+		if err := ps.m.checkURL(step.Value); err != nil {
 			return err
 		}
-		return m.gotoLocked(page, step.Value)
+		ps.lastURL = step.Value
+		return ps.gotoLocked(page, step.Value)
 	case "click":
 		el, err := p.Element(step.Selector)
 		if err != nil {
-			return m.elementErr(step.Selector, err)
+			return elementErr(step.Selector, err)
 		}
 		// Left button, single click; Click itself waits for the element to be
 		// interactable and enabled first.
@@ -77,7 +85,7 @@ func (m *Manager) runStepLocked(page *rod.Page, step Step) error {
 	case "fill":
 		el, err := p.Element(step.Selector)
 		if err != nil {
-			return m.elementErr(step.Selector, err)
+			return elementErr(step.Selector, err)
 		}
 		// Select-then-clear: Input appends to existing content, so emptying
 		// first makes fill a replace, which is what callers expect.
@@ -88,17 +96,17 @@ func (m *Manager) runStepLocked(page *rod.Page, step Step) error {
 	case "hover":
 		el, err := p.Element(step.Selector)
 		if err != nil {
-			return m.elementErr(step.Selector, err)
+			return elementErr(step.Selector, err)
 		}
 		return el.Hover()
 	case "scroll":
-		return m.scrollLocked(page, step.Value)
+		return scrollLocked(page, step.Value)
 	case "key":
-		return m.keyLocked(page, step.Value)
+		return keyLocked(ps.m.sessionCtx, ps.m.stepTimeout(), page, step.Value)
 	case "select":
 		el, err := p.Element(step.Selector)
 		if err != nil {
-			return m.elementErr(step.Selector, err)
+			return elementErr(step.Selector, err)
 		}
 		values := splitCSV(step.Value)
 		if len(values) == 0 {
@@ -111,7 +119,7 @@ func (m *Manager) runStepLocked(page *rod.Page, step Step) error {
 }
 
 // elementErr wraps a failed element lookup with the selector.
-func (m *Manager) elementErr(selector string, err error) error {
+func elementErr(selector string, err error) error {
 	return fmt.Errorf("find element %q: %w", selector, err)
 }
 
@@ -120,7 +128,7 @@ func (m *Manager) elementErr(selector string, err error) error {
 //   - "down"      — one viewport down
 //   - "up"        — one viewport up
 //   - "<px>"      — a signed pixel offset relative to the current position
-func (m *Manager) scrollLocked(page *rod.Page, value string) error {
+func scrollLocked(page *rod.Page, value string) error {
 	var js string
 	switch v := strings.ToLower(strings.TrimSpace(value)); v {
 	case "", "top":
@@ -146,12 +154,12 @@ func (m *Manager) scrollLocked(page *rod.Page, value string) error {
 // keyLocked presses one or more keys, space-separated from a small named-key
 // vocabulary plus single characters ("Enter", "Escape", "Tab", "Backspace",
 // "ArrowDown", "a", …). Multiple keys press in sequence.
-func (m *Manager) keyLocked(page *rod.Page, value string) error {
+func keyLocked(sessionCtx context.Context, timeout time.Duration, page *rod.Page, value string) error {
 	keys := strings.Fields(strings.TrimSpace(value))
 	if len(keys) == 0 {
 		return fmt.Errorf("key requires a key name, e.g. \"Enter\"")
 	}
-	ctx, cancel := context.WithTimeout(m.sessionCtx, m.stepTimeout())
+	ctx, cancel := context.WithTimeout(sessionCtx, timeout)
 	defer cancel()
 	kb := page.Context(ctx).Keyboard
 	for _, name := range keys {

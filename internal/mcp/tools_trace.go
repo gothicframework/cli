@@ -52,7 +52,8 @@ func (s *surface) traceTool(ctx context.Context, _ *mcp.CallToolRequest, in trac
 // ── logs ───────────────────────────────────────────────────────────────────
 
 type logsIn struct {
-	Last int `json:"last,omitempty" jsonschema:"how many records (default 20, capped at 200)"`
+	Page string `json:"page,omitempty" jsonschema:"optional page label whose retained console to read (omit = this MCP connection's own page)"`
+	Last int    `json:"last,omitempty" jsonschema:"how many records (default 20, capped at 200)"`
 }
 
 type logsOut struct {
@@ -73,7 +74,7 @@ type consoleRecord struct {
 	TimestampMs int64  `json:"timestamp_ms"`
 }
 
-func (s *surface) logsTool(_ context.Context, _ *mcp.CallToolRequest, in logsIn) (*mcp.CallToolResult, logsOut, error) {
+func (s *surface) logsTool(_ context.Context, req *mcp.CallToolRequest, in logsIn) (*mcp.CallToolResult, logsOut, error) {
 	c, err := s.currentCap()
 	if err != nil {
 		return nil, logsOut{}, err
@@ -92,8 +93,13 @@ func (s *surface) logsTool(_ context.Context, _ *mcp.CallToolRequest, in logsIn)
 		out.Records = append(out.Records, timelineEntry{Source: "bus", Record: rec})
 	}
 	// The page's retained console messages ride along when a managed browser
-	// exists; a session without one simply omits the plane.
-	if b, err := c.needBrowser(); err == nil {
+	// pool exists; a session without one simply omits the plane. Reading the
+	// console does not launch a browser or create a page.
+	if c.Browser != nil {
+		b, _, err := pageBrowser(c, req, in.Page)
+		if err != nil {
+			return nil, logsOut{}, err
+		}
 		for _, e := range b.Console(last) {
 			out.Console = append(out.Console, consoleRecord{Type: e.Type, Text: e.Text, TimestampMs: e.TimestampMs})
 		}

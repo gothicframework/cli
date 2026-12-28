@@ -43,14 +43,15 @@ func (command *HotReloadCommand) mountMCPSurface() {
 		output.Tag("MCP"), output.Link(mcpProxyBase+mcp.MCPEndpointPath))
 }
 
-// mcpCapability builds the session's machinery snapshot: the managed browser,
-// the build controller, the observation timeline over the proxy's HTTP
-// surface, the version-gated skill set, and the two dev-bus seams. It runs on
-// every MCP request and at server construction, so it touches only
-// concurrency-safe surfaces.
+// mcpCapability builds the session's machinery snapshot: the managed browser
+// pool (one shared browser process, one isolated page per named session), the
+// build controller, the observation timeline over the proxy's HTTP surface,
+// the version-gated skill set, and the two dev-bus seams. It runs on every
+// MCP request and at server construction, so it touches only concurrency-safe
+// surfaces.
 func (command *HotReloadCommand) mcpCapability() *mcp.Capability {
 	return &mcp.Capability{
-		Browser: mcp.NewBrowserPort(command.sessionBrowser()),
+		Browser: mcp.NewBrowserPool(command.sessionBrowser()),
 		Build:   command.buildCtl(),
 		Timeline: mcp.HTTPBaseTimeline{
 			Base: mcpProxyBase,

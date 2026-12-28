@@ -1082,3 +1082,281 @@ func TestServeHTTP_BusMethodNotAllowed(t *testing.T) {
 		t.Errorf("status = %d, want 405", rec.Code)
 	}
 }
+
+// ── Host guard (DNS-rebinding defense) ──
+
+func TestHostGuardAllowlist(t *testing.T) {
+	guard := newHostGuard("dev.internal")
+	tests := []struct {
+		host string
+		want bool
+	}{
+		{"localhost:3000", true},
+		{"LOCALHOST:3000", true},
+		{"localhost", true},
+		{"127.0.0.1:3000", true},
+		{"127.0.0.1", true},
+		{"[::1]:3000", true},
+		{"[::1]", true},
+		{"dev.internal:3000", true},
+		{"DEV.INTERNAL", true},
+		{"evil.example:3000", false},
+		{"localhost.evil.example:3000", false},
+		{"localhost.evil.example", false},
+		{"dev.internal.evil.example:3000", false},
+		{"localhost:3000@evil.example", false},
+		{"user@localhost:3000", false},
+		{"localhost:3000/evil", false},
+		{"localhost:abc", false},
+		{"localhost:0", false},
+		{"localhost:70000", false},
+		{"[::1", false},
+		{"[localhost]:3000", false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		if got := guard.allows(tt.host); got != tt.want {
+			t.Errorf("guard.allows(%q) = %v, want %v", tt.host, got, tt.want)
+		}
+	}
+}
+
+func TestServeHTTP_HostGuardRejectsNonLocalHosts(t *testing.T) {
+	var backendHit atomic.Bool
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backendHit.Store(true)
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, "<html><body>backend</body></html>")
+	}))
+	defer backend.Close()
+
+	proxy := NewProxyHelper()
+	stubProxyTarget(t, &proxy, backend)
+	proxy.enableHostGuard("localhost")
+
+	routes := []struct{ method, path, body string }{
+		{http.MethodGet, "/_gothicframework/reload/script.js", ""},
+		{http.MethodGet, "/_gothicframework/reload/events", ""},
+		{http.MethodPost, "/_gothicframework/reload/events", ""},
+		{http.MethodGet, "/_gothicframework/reload/bus", ""},
+		{http.MethodPost, "/_gothicframework/reload/bus", `{"records":[]}`},
+		{http.MethodGet, "/some/page", ""},
+	}
+	badHosts := []string{
+		"evil.example:3000",
+		"localhost.evil.example:3000",
+		"evil.example",
+		"localhost:abc",
+		"localhost:3000/path",
+		"evil@localhost:3000",
+		"[::1:3000",
+		"",
+	}
+	for _, host := range badHosts {
+		for _, rt := range routes {
+			req := httptest.NewRequest(rt.method, rt.path, strings.NewReader(rt.body))
+			req.Host = host
+			rec := httptest.NewRecorder()
+			proxy.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("%s %s with Host %q = %d, want 403", rt.method, rt.path, host, rec.Code)
+			}
+		}
+	}
+	if backendHit.Load() {
+		t.Error("a request with a non-local Host reached the proxied backend")
+	}
+}
+
+func TestServeHTTP_HostGuardAllowsLoopbackHosts(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, "<html><body>backend</body></html>")
+	}))
+	defer backend.Close()
+
+	proxy := NewProxyHelper()
+	stubProxyTarget(t, &proxy, backend)
+	proxy.enableHostGuard("localhost")
+
+	for _, host := range []string{
+		"localhost:3000",
+		"LOCALHOST:3000",
+		"127.0.0.1:3000",
+		"[::1]:3000",
+		"localhost",
+		"127.0.0.1",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/_gothicframework/reload/script.js", nil)
+		req.Host = host
+		rec := httptest.NewRecorder()
+		proxy.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Errorf("internal route with Host %q = %d, want 200", host, rec.Code)
+		}
+
+		req = httptest.NewRequest(http.MethodGet, "/some/page", nil)
+		req.Host = host
+		rec = httptest.NewRecorder()
+		proxy.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "backend") {
+			t.Errorf("proxied route with Host %q = %d body %q, want 200 with backend", host, rec.Code, rec.Body.String())
+		}
+
+		req = httptest.NewRequest(http.MethodPost, "/_gothicframework/reload/bus", strings.NewReader(`{"records":[{"t":1}]}`))
+		req.Host = host
+		rec = httptest.NewRecorder()
+		proxy.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Errorf("bus POST with Host %q = %d, want 200", host, rec.Code)
+		}
+	}
+}
+
+// TestRunProxyEnablesHostGuard exercises the production wiring: RunProxy turns
+// on the Host allowlist before listening. An invalid port makes the listen
+// attempt fail immediately without opening a socket.
+func TestRunProxyEnablesHostGuard(t *testing.T) {
+	proxy := NewProxyHelper()
+	target := mustParseURL("http://localhost:60714")
+	if err := proxy.RunProxy("127.0.0.1", -1, target); err == nil {
+		t.Fatal("expected RunProxy to reject an invalid port")
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/_gothicframework/reload/script.js", nil)
+	req.Host = "evil.example:3000"
+	rec := httptest.NewRecorder()
+	proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("Host evil.example:3000 after RunProxy = %d, want 403", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/_gothicframework/reload/script.js", nil)
+	req.Host = "localhost:3000"
+	rec = httptest.NewRecorder()
+	proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("Host localhost:3000 after RunProxy = %d, want 200", rec.Code)
+	}
+}
+
+// ── Same-origin checks and SSE CORS removal ──
+
+func TestOriginMatchesHost(t *testing.T) {
+	tests := []struct {
+		origin string
+		host   string
+		want   bool
+	}{
+		{"", "localhost:3000", true},
+		{"http://localhost:3000", "localhost:3000", true},
+		{"http://LOCALHOST:3000", "localhost:3000", true},
+		{"HTTP://LOCALHOST:3000", "localhost:3000", true},
+		{"https://localhost:3000", "localhost:3000", true},
+		{"http://localhost", "localhost:80", true},
+		{"http://localhost:80", "localhost", true},
+		{"https://localhost", "localhost", true},
+		{"http://[::1]:3000", "[::1]:3000", true},
+		{"http://localhost:8080", "localhost:3000", false},
+		{"http://evil.example", "localhost:3000", false},
+		{"null", "localhost:3000", false},
+		{"http://localhost:3000/path", "localhost:3000", false},
+		{"http://user@localhost:3000", "localhost:3000", false},
+		{"ws://localhost:3000", "localhost:3000", false},
+	}
+	for _, tt := range tests {
+		if got := originMatchesHost(tt.origin, tt.host); got != tt.want {
+			t.Errorf("originMatchesHost(%q, %q) = %v, want %v", tt.origin, tt.host, got, tt.want)
+		}
+	}
+}
+
+func TestServeHTTP_ReloadEventsPostOriginCheck(t *testing.T) {
+	proxy := NewProxyHelper()
+	tests := []struct {
+		name   string
+		origin string
+		host   string
+		want   int
+	}{
+		{"cross-origin rejected", "http://evil.example", "localhost:3000", http.StatusForbidden},
+		{"mismatched port rejected", "http://localhost:8080", "localhost:3000", http.StatusForbidden},
+		{"opaque origin rejected", "null", "localhost:3000", http.StatusForbidden},
+		{"same-origin allowed", "http://localhost:3000", "localhost:3000", http.StatusOK},
+		{"default port allowed", "http://localhost", "localhost:80", http.StatusOK},
+		{"no origin allowed", "", "localhost:3000", http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/_gothicframework/reload/events", nil)
+			req.Host = tt.host
+			if tt.origin != "" {
+				req.Header.Set("Origin", tt.origin)
+			}
+			rec := httptest.NewRecorder()
+			proxy.ServeHTTP(rec, req)
+			if rec.Code != tt.want {
+				t.Errorf("POST reload events with Origin %q and Host %q = %d, want %d",
+					tt.origin, tt.host, rec.Code, tt.want)
+			}
+		})
+	}
+}
+
+func TestServeHTTP_BusPostOriginCheck(t *testing.T) {
+	proxy := NewProxyHelper()
+	body := `{"records":[{"t":1}]}`
+
+	req := httptest.NewRequest(http.MethodPost, "/_gothicframework/reload/bus", strings.NewReader(body))
+	req.Host = "localhost:3000"
+	req.Header.Set("Origin", "http://evil.example")
+	rec := httptest.NewRecorder()
+	proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("cross-origin bus POST = %d, want 403", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/_gothicframework/reload/bus", strings.NewReader(body))
+	req.Host = "localhost:3000"
+	req.Header.Set("Origin", "http://localhost:3000")
+	rec = httptest.NewRecorder()
+	proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("same-origin bus POST = %d, want 200", rec.Code)
+	}
+}
+
+func TestSSE_NoWildcardCORS(t *testing.T) {
+	proxy := NewProxyHelper()
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodGet, "/_gothicframework/reload/events", nil).WithContext(ctx)
+	rec := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		proxy.ServeHTTP(rec, req)
+		close(done)
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SSE handler did not return after context cancellation")
+	}
+
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Errorf("Access-Control-Allow-Origin = %q, want empty (same-origin only)", got)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Headers"); got != "" {
+		t.Errorf("Access-Control-Allow-Headers = %q, want empty", got)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/event-stream" {
+		t.Errorf("Content-Type = %q, want text/event-stream", ct)
+	}
+	if !strings.Contains(rec.Body.String(), "data: ping") {
+		t.Errorf("expected ping in SSE output, got %q", rec.Body.String())
+	}
+}

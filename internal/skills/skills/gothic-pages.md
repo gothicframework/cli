@@ -211,7 +211,7 @@ templ integration contract above.)
 type LoginPageProps = interface{} // single Props struct; use interface{} when there are none
 
 var LoginConfig = routes.RouteConfig[LoginPageProps]{
-    Type:       routes.DYNAMIC,        // auth-required pages are DYNAMIC
+    Type:       routes.DYNAMIC,        // required: STATIC, DYNAMIC or ISR
     HttpMethod: routes.GET,
     Middleware: func(w http.ResponseWriter, r *http.Request) LoginPageProps {
         return LoginPageProps{} // load data; chi.URLParam(r, "name") for URL params
@@ -220,6 +220,13 @@ var LoginConfig = routes.RouteConfig[LoginPageProps]{
 
 templ Login(props LoginPageProps) { ... }
 ```
+
+`Type` must be set explicitly on every `RouteConfig` and `ApiRouteConfig`:
+the zero value is `UNSET`, and registering a route without a type panics.
+`ISR` also requires `RevalidateInSec > 0`; setting `RevalidateInSec` on
+`STATIC` or `DYNAMIC` is rejected. Pages/components with no `RouteConfig` var
+still use `routes.DefaultConfig` (`STATIC`, `GET`), and API files with no
+config use `DefaultApiConfig` (`DYNAMIC`, `GET`).
 
 ### The cache ladder (STATIC / ISR / DYNAMIC)
 
@@ -235,7 +242,10 @@ every visitor, and the origin re-renders at most once per TTL window
 stale-while-revalidate refresh on its own schedule). The database sees one
 query per interval, not one per visitor. The headers emitted on ISR
 (`Cache-Control: max-age=N, stale-while-revalidate=N, stale-if-error=N`)
-are honored by the CDN in front of the app (`gothic-config-deploy`).
+are honored by the CDN in front of the app (`gothic-config-deploy`). In
+`CACHE_CONTROL_HEADERS` mode the framework stamps that default only on 2xx
+responses and only when neither the middleware nor the handler set its own
+`Cache-Control`; errors and redirects get no default cache header.
 
 ### The cache trap (before any auth or per-user page)
 
@@ -294,7 +304,8 @@ guard pages are `DYNAMIC`.
 
 ### Other RouteConfig fields
 
-`RevalidateInSec` (ISR TTL), `WasmCompiler` / `WasmCompression` (with
+`RevalidateInSec` (ISR TTL, required and `> 0` on `ISR`; rejected on
+`STATIC`/`DYNAMIC`), `WasmCompiler` / `WasmCompression` (with
 `ClientSideState`, the WASM section below), `Multiplexed bool` (one shared
 WASM instance across N placements of the same component type, details in
 the WASM section). `Path` is auto-populated by `RegisterRoute`: leave it
@@ -344,12 +355,18 @@ func Products(w http.ResponseWriter, r *http.Request) { /* plain handler */ }
 
 - Discovery: first `var X = routes.ApiRouteConfig{...}` → config; first
   top-level func with no return values → handler. Fallback:
-  `DefaultApiConfig` (GET, DYNAMIC).
+  `DefaultApiConfig` (GET, DYNAMIC). Set `Type` explicitly on the config;
+  `ISR` needs `RevalidateInSec > 0`, and `STATIC`/`DYNAMIC` reject it.
 - URL params use the same `var_paramName/` convention; read with
   `chi.URLParam`.
 - `src/api/` routes are registered WITHOUT auth middleware.
   Auth-protected or HTML-fragment (HTMX) endpoints are registered manually
   in `main.go` middleware groups.
+- Cache keys include the HTTP method and full request URI (query string), so
+  methods and query variants do not share entries.
+- Cached API responses preserve shareable response headers; `Set-Cookie`,
+  hop-by-hop headers, `Date` and `Content-Length` are never stored or
+  replayed. Legacy cached entries without headers still decode.
 - Cache status rules: a 5xx response is NEVER cached (a flaky upstream
   cannot poison the store); a 4xx IS cached (a miss is deterministic); a
   handler that errors mid-render answers 500 and caches nothing.
@@ -1243,7 +1260,8 @@ database relief, or SEO. The detail lives in the sections above.
   plus templ's conditional style expressions (`templ.KV`) when a value is
   genuinely computed; configure the project's `tailwind.config.js`.
 - Choose route types per page with the cache ladder's consequences in
-  mind; set `RevalidateInSec` on ISR routes.
+  mind; set `Type` explicitly on every route and `RevalidateInSec` (positive)
+  on ISR routes.
 - Read URL params via `chi.URLParam` inside the `Middleware` func and
   return per-request props; convert `var_` directories into typed props.
 - Embed stateful WASM components with
@@ -1407,6 +1425,8 @@ database relief, or SEO. The detail lives in the sections above.
 | Script runs before it exists / duplicated per mount | A `<script>` inside a component body rendered N times | Load vendored scripts from the layout, pinned (see `gothic-philosophy`); or move the logic to WASM |
 | Dynamic attribute silently renamed | Sanitization rejected an unsafe key | Fix the key; pass scripts as `templ.ComponentScript` |
 | Route registers as `DefaultConfig` | No `RouteConfig` var in file | Add `var X = routes.RouteConfig[T]{...}` |
+| Route panics at registration: `has no Type configured` | `RouteConfig`/`ApiRouteConfig` omitted `Type` (zero value is `UNSET`) | Set `Type: routes.STATIC`, `DYNAMIC` or `ISR` |
+| Route panics: `ISR` without positive `RevalidateInSec`, or `RevalidateInSec` set on `STATIC`/`DYNAMIC` | Invalid cache config | Set `RevalidateInSec > 0` only on `ISR` routes |
 | URL param always empty | Directory not named `var_paramName` | Rename the directory to the `var_` convention |
 | Auth not enforced on a page | Route type is STATIC: its middleware ran once (the first cache-miss request) and the cached render is served to every later request | Use DYNAMIC for anything auth/session/role-dependent |
 | Everyone sees one user's data on a "static" page | Per-user render cached (STATIC/ISR) | Route type `DYNAMIC` |

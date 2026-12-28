@@ -26,9 +26,10 @@ type HelloWorldResponse struct {
  * `HelloWorldConfig` registers this handler as an API route.
  *
  * - `HttpMethod`: Specifies that this endpoint handles HTTP GET requests.
- * - `Type`: Controls caching behavior: routes.DYNAMIC (default, no caching),
- *   routes.STATIC (cached forever), or routes.ISR (cached with TTL).
- * - `RevalidateInSec`: When Type is ISR, sets the TTL in seconds for cache entries.
+ * - `Type`: Controls caching behavior and must be set explicitly: routes.DYNAMIC
+ *   (no caching), routes.STATIC (cached forever), or routes.ISR (cached with TTL).
+ * - `RevalidateInSec`: Required when Type is ISR (must be greater than zero);
+ *   not allowed on STATIC or DYNAMIC routes.
  *
  * Example with ISR caching:
  *   var MyConfig = routes.ApiRouteConfig{
