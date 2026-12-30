@@ -28,9 +28,9 @@ var updateGoldens = flag.Bool("update", false, "rewrite the golden rendering sna
 var goldenLines = []Line{{
 	Name: "next",
 	Pins: map[string]string{
-		"github.com/gothicframework/core":        "v1.7.0-beta.1",
-		"github.com/gothicframework/components":  "v1.3.2-beta.1",
-		"github.com/gothicframework/middlewares": "v1.3.2-beta.1",
+		"github.com/gothicframework/core":        "v1.7.0",
+		"github.com/gothicframework/components":  "v1.3.2",
+		"github.com/gothicframework/middlewares": "v1.3.2",
 	},
 }}
 
