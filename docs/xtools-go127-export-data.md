@@ -26,7 +26,7 @@ The real error (`cannot decode … export data version 5 is greater than maximum
 supported version 4`) is swallowed by go/packages as a "secondary error", so the
 surface message is misleading and sounds like a TinyGo problem. It is not —
 **TinyGo never runs**; the fatal happens during the CLI's own scan, before the
-managed TinyGo 0.43.0 toolchain is invoked.
+managed TinyGo 0.45.0 toolchain is invoked.
 
 **Fix:** bump `golang.org/x/tools` in `cli/go.mod` to a reader that understands
 version-5 export data — **v0.53.0 verified working end-to-end** (see below).
@@ -97,7 +97,7 @@ go build ./internal/... && go test ./internal/build/...   # spot gates
   `gcimporter` accepts format version 5 (not done — v0.53.0 was the verified
   candidate at hand).
 - `wasm_binary.go` / the TinyGo pin are **not** part of this fix; keep the
-  TinyGo `0.43.0` pin as is.
+  TinyGo `0.45.0` pin as is.
 
 ## Release runbook (next CLI beta)
 

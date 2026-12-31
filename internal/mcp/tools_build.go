@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/gothicframework/cli/v4/internal/buildctl"
+	"github.com/gothicframework/cli/v4/internal/cssmodules"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -25,6 +26,7 @@ type buildOut struct {
 	Recompiled  []buildctl.Recompiled `json:"recompiled,omitempty"`
 	NowStale    []string              `json:"nowStale,omitempty"`
 	Diagnostics []buildctl.Diagnostic `json:"diagnostics,omitempty"`
+	Warnings    []cssmodules.Warning  `json:"warnings,omitempty"`
 	Raw         string                `json:"raw,omitempty"`
 	Suppressed  bool                  `json:"suppressed,omitempty"`
 }
@@ -39,6 +41,7 @@ func renderBuildOut(res buildctl.BuildResult) buildOut {
 		Recompiled:  res.Recompiled,
 		NowStale:    res.NowStale,
 		Diagnostics: res.Diagnostics,
+		Warnings:    res.Warnings,
 		Raw:         res.Raw,
 		Suppressed:  res.Suppressed,
 	}

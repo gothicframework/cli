@@ -1,0 +1,12 @@
+/* Page-scoped stylesheet for src/pages/index.templ.
+   Gothic compiles every *.css under src/css to public/css/<same path> with a
+   content hash, and the page loads it with
+   @gothicComponents.CSSModule("pages/index.css"). Plain CSS is minified in Go;
+   add @apply, theme() or @screen here and the build routes the file through
+   Tailwind automatically. */
+.index-title-gradient {
+  background: linear-gradient(90deg, #ec4899, #a855f7, #60a5fa);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}

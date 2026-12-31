@@ -100,14 +100,19 @@ func (h *TailwindHelper) EnsureBinary() (string, error) {
 	return cachedPath, nil
 }
 
-// Build runs the Tailwind CSS build (one-shot, minified).
+// Build runs the Tailwind CSS build (one-shot, minified) for the default
+// global entry. It is the primitive used when no CSS modules stage applies.
 func (h *TailwindHelper) Build() error {
+	return h.RunFile("src/css/app.css", "public/styles.css")
+}
+
+// RunFile compiles one CSS input file with the Tailwind CLI (minified).
+func (h *TailwindHelper) RunFile(input, output string) error {
 	bin, err := h.EnsureBinary()
 	if err != nil {
 		return fmt.Errorf("error resolving tailwind binary: %w", err)
 	}
-
-	if _, err := runner.Run(context.Background(), bin, "-i", "src/css/app.css", "-o", "public/styles.css", "--minify"); err != nil {
+	if _, err := runner.Run(context.Background(), bin, "-i", input, "-o", output, "--minify"); err != nil {
 		return fmt.Errorf("error generating tailwind css: %w", err)
 	}
 	return nil

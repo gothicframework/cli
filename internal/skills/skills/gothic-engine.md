@@ -1,6 +1,6 @@
 ---
 name: gothic-engine
-description: "Gothic engine: two doors in one skill. Part I: the laws every tool, template and generated artifact must hold (naming and validation regexes, deterministic resource names, the versioning model, append-only enums, generated-file rules, import-path hygiene); consult before changing anything with a rule. Part II: the WASM engine internals (the three actors, the two-tier gothic:* bus, the zero-copy JS bridge, the binary wire format, teardown, the TinyGo GC reality, the debugging playbook with console fingerprints). Read it when a bug smells like the engine."
+description: "Gothic engine: two doors in one skill. Part I: the laws every tool, template and generated artifact must hold (naming and validation regexes, deterministic resource names, the versioning model, append-only enums, generated-file rules, CSS Modules contract, import-path hygiene); consult before changing anything with a rule. Part II: the WASM engine internals (the three actors, the two-tier gothic:* bus, the zero-copy JS bridge, the binary wire format, teardown, the TinyGO GC reality, the debugging playbook with console fingerprints). Read it when a bug smells like the engine."
 applies_to: "core@>=1.0.0,<2.0.0"
 ---
 
@@ -53,6 +53,42 @@ The full design rationale behind the bet lives in the `gothic-philosophy` skill;
 ### Generated files: never hand-edited
 
 `src/routes/routes_gen.go`, `src/topics/topic_gen.go`, the root `gothic_embed.go` (EMBEDDED static mode), and everything under `.gothicCli/` are outputs of `gothic build` / `gothic wasm` / deploy. Edit the source `.templ`/`.go`/`infra/` files and regenerate. WASM cache: `.gothicCli/wasm-cache.json` (per-symbol hashes); templ cache: `.gothicCli/templ-cache.json`.
+
+:::gothic components@>=1.4.0-beta.1 middlewares@>=1.4.0-beta.1
+With CSS Modules the generated set also includes the root `css_modules_gen.go`,
+everything under `public/css/`, and the build state under `.gothicCli/`
+(`css-cache.json`, `css-warnings.json`, and the `css/scoped/` staging files). Edit
+`src/css/**/*.css` and regenerate with `gothic css` / `gothic build` / `hot-reload`.
+:::
+
+:::gothic components@>=1.4.0-beta.1 middlewares@>=1.4.0-beta.1
+### CSS Modules contract
+
+- **Layout**: `src/css/app.css` is the global Tailwind entry (`public/styles.css`,
+  linked by `@gothicComponents.Styles()`); every other `*.css` under `src/css/**`
+  is a module compiled to `public/css/<same path>.css` with a content-hash URL
+  `?v=<sha256(output)[:16]>`.
+- **No Tailwind directives in modules**: `@tailwind` belongs only in `app.css`; a
+  module that uses it fails the build with `file:line`. `@apply`, `theme()`,
+  `config()`, `@screen`, `@responsive`, `@variants`, `@import`, and `@layer
+  base|components|utilities` route the module through Tailwind; plain CSS is
+  minified in Go.
+- **Loading**: `@gothicComponents.CSSModule("pages/home.css")` emits the link from
+  the generated manifest; the per-request tracker installed by
+  `middlewares.Middleware` emits each module once per response.
+- **Collisions**: plain modules share the class namespace; two modules loaded
+  together by the same template tree that define the same class emit
+  `warning [css-class-collision]` and write `.gothicCli/css-warnings.json` (MCP
+  `build_css`/`sync` expose them too). Warnings never fail the build.
+- **Scoped modules**: `*.module.css` hashes local classes and `@keyframes`
+  deterministically; `composes`/`:global(...)` work; `@import` is rejected. Read
+  classes with `CSSClass("module", "class", extras...)` (or `LookupCSSClass` for
+  `(string, error)`); literal calls in `.templ` are validated at build time.
+- **Cache**: `.gothicCli/css-cache.json` keys each unit by an input hash; an
+  unchanged unit is not recompiled, and an edited module changes only its own
+  `?v=` URL. `public/styles.css` and the module files are cacheable immutably
+  because the URL changes with the content.
+:::
 
 ### Import-path hygiene
 
@@ -143,6 +179,9 @@ Two diagnostics live here: a `_default` scope in debug output means the scope-ID
 - Rely on deterministic naming: the same module path + project name always derives the same suffix and resource names.
 - Validate inputs against the exact regexes above before any name reaches AWS.
 - Add NEW enum values by appending (documenting the ordinal), and version-gate any code that depends on the new value.
+:::gothic components@>=1.4.0-beta.1 middlewares@>=1.4.0-beta.1
+- Author CSS modules (`src/css/**`) with `@gothicComponents.CSSModule(...)`, keep `@tailwind` in `app.css`, and treat `.gothicCli/css-warnings.json` / MCP `warnings` as required review items.
+:::
 - Treat the `require`-block versions as the authoritative library versions when checking capability or compatibility.
 
 **Engine (Part II):**
@@ -160,6 +199,9 @@ Two diagnostics live here: a `_default` scope in debug output means the scope-ID
 - Emit or keep the legacy v2 org import paths in v3 code: run
   `gothic migrate-v3` instead of hand-fixing them.
 - Share an ECR repo across stages, or make `ResourceSuffix` non-deterministic.
+:::gothic components@>=1.4.0-beta.1 middlewares@>=1.4.0-beta.1
+- Hand-edit `css_modules_gen.go`, `public/css/**`, or `.gothicCli/css-*`; put `@tailwind` or `@import` (in `*.module.css`) inside a module; pass dynamic user input to `CSSModule`/`CSSClass`.
+:::
 - Ship hand-written glue `.js` files when the capability exists in the Go/WASM layer: check typed `Fetch`, `Decode`, topics and htmx first; a vendored third-party `<script>` is the last-resort escape hatch, not the default.
 - Bypass the declared-stage check with a typo'd stage name: it is the guard against parallel stacks.
 

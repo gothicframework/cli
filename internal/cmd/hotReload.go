@@ -484,6 +484,12 @@ func (command *HotReloadCommand) shouldHandle(path string, op fsnotify.Op) bool 
 	}
 
 	ext := filepath.Ext(path)
+	if ext == ".css" {
+		// CSS modules under src/css trigger a rebuild (the CSS stage runs
+		// synchronously before the app restarts and the browser reloads).
+		p := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(path)), "./")
+		return strings.HasPrefix(p, "src/css/")
+	}
 	for _, e := range command.watchedExtensions {
 		if e == ext {
 			return true
@@ -636,6 +642,13 @@ func (command *HotReloadCommand) rebuild() {
 	if trigger := command.takeTrigger(); trigger != "" {
 		output.Println("%s %s", output.Tag("Rebuilding"), output.Link(displayPath(trigger)))
 		command.sseSend("building", displayPath(trigger))
+	}
+
+	command.phase("Build CSS modules...")
+	if err := command.cli.BuildCSSModulesOnly(); err != nil {
+		output.Errorln("CSS modules failed: %v", err)
+		command.sseSend("builderror", "css: "+err.Error())
+		return
 	}
 
 	command.phase("Build routes...")

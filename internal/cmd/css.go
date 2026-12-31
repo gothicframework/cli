@@ -38,6 +38,6 @@ func newCssCommand(cli gothic_cli.GothicCli) RunEFunc {
 		command := newCssCommandCli(&cli)
 		// Load config to pick up tailwindBinary override if present
 		command.cli.GetConfig()
-		return command.cli.Tailwind.Build()
+		return command.cli.BuildCSS()
 	}
 }

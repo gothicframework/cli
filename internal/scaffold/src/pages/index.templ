@@ -51,6 +51,7 @@ var IndexConfig = routes.RouteConfig[IndexPageProps]{
 
 templ Index(props IndexPageProps) {
 	@layouts.PageLayout(false) {
+		@gothicComponents.CSSModule("pages/index.css")
 		<section class="text-center pt-12 pb-8 max-w-xl">
 			<div class="mx-auto mb-6 w-28 h-28 rounded-full p-1 overflow-hidden bg-[linear-gradient(135deg,#2c2350,#14102b)] shadow-[0_0_30px_rgba(124,58,237,0.35)]">
 				<div class="w-full h-full rounded-full overflow-hidden bg-black">
@@ -58,7 +59,7 @@ templ Index(props IndexPageProps) {
 				</div>
 			</div>
 			<div class="font-mono text-[10px] tracking-[0.32em] text-pink-400 uppercase">YOUR APP IS RUNNING</div>
-			<h1 class="mt-3 text-4xl sm:text-5xl font-extrabold tracking-tight">Welcome to the Gothic Framework</h1>
+			<h1 class="mt-3 text-4xl sm:text-5xl font-extrabold tracking-tight index-title-gradient">Welcome to the Gothic Framework</h1>
 			<p class="mt-4 text-gray-400 text-base leading-relaxed">
 				A web framework made in <strong class="text-blue-300">Go</strong>. Fast, responsive, <strong class="text-pink-400">agent friendly</strong>.
 				Minimal JavaScript, Tailwind styling, and simple deploys on AWS, GCP, or your own server.

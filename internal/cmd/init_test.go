@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gothicframework/cli/v4/internal/astconfig"
 	gothic_cli "github.com/gothicframework/cli/v4/internal/cli"
 	"github.com/gothicframework/cli/v4/internal/scaffold"
-	"github.com/gothicframework/cli/v4/internal/astconfig"
 )
 
 func runInitInDir(t *testing.T, dir string) error {
@@ -81,6 +81,7 @@ func TestInitCreatesSrcStructure(t *testing.T) {
 		"src/components/mcpSetup.templ",
 		"src/components/deployTarget.templ",
 		"src/css/app.css",
+		"src/css/pages/index.css",
 		"src/api/helloWorld.go",
 	}
 	for _, f := range expected {

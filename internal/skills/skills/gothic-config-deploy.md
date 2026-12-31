@@ -1,6 +1,6 @@
 ---
 name: gothic-config-deploy
-description: "Gothic project operation: the gothic.config.go schema (Runtime cache/static modes, CacheConfig), main.go wiring, the static-literal parse contract, GOTHIC_MODE=dev, the ENV/secret builders (gothic.Env/SSMParam/SecretsManager; Secrets Manager maps to AWS Secrets Manager or GCP Secret Manager), the BeforeDeploy/AfterDeploy hooks, and gothic deploy --action deploy|delete --stage <stage> (AWS: OpenTofu Lambda + Function URL + CloudFront + S3, custom domains, CDN Allow rules, infra/, stages; GCP: Cloud Run with two serving profiles, basic and CDN with load balancer, DNSZone, ENV literals or Secret Manager names, the deploy holding until the site answers HTTPS, stamped redeploys visible on a plain reload; Binary: the self-hosted server build). Use when configuring the project, sourcing ENV values, wiring hooks, choosing a deploy target, or running `gothic deploy`."
+description: "Gothic project operation: the gothic.config.go schema (Runtime cache/static modes, CacheConfig), main.go wiring, the static-literal parse contract, GOTHIC_MODE=dev, the ENV/secret builders (gothic.Env/SSMParam/SecretsManager; Secrets Manager maps to AWS Secrets Manager or GCP Secret Manager), the BeforeDeploy/AfterDeploy hooks, and gothic deploy --action deploy|delete --stage <stage> (AWS: OpenTofu Lambda + Function URL + CloudFront + S3, custom domains, CDN Allow rules, infra/, stages; GCP: Cloud Run with two serving profiles, basic and CDN with load balancer, DNSZone, ENV literals or Secret Manager names, the deploy holding until the site answers HTTPS, stamped redeploys visible on a plain reload; Binary: the self-hosted server build). CSS Modules build/deploy/cache notes are included. Use when configuring the project, sourcing ENV values, wiring hooks, choosing a deploy target, or running `gothic deploy`."
 applies_to: "core@>=1.0.0,<2.0.0 middlewares@>=1.3.0"
 ---
 
@@ -31,6 +31,12 @@ Deploy (Target: AWS, then GCP, then Binary) → CAN/CANNOT → pitfalls.
   session.
 - `gothic deploy --action deploy|delete --stage <stage>` ships or tears
   down a declared stage (the Deploy section below).
+
+:::gothic components@>=1.4.0-beta.1 middlewares@>=1.4.0-beta.1
+- `gothic init` also ships a CSS module example (`src/css/pages/index.css`, loaded
+  with `@gothicComponents.CSSModule("pages/index.css")` in the starter page) and
+  generates `css_modules_gen.go`; `public/css/` is gitignored like `public/wasm/`.
+:::
 
 ## The project config (gothic.config.go)
 
@@ -378,6 +384,17 @@ CloudFront invalidation clears the edge, never the browser), and a wrong
 asset path answers **403, not 404** (OAC grants GetObject, not
 ListBucket).
 
+:::gothic components@>=1.4.0-beta.1 middlewares@>=1.4.0-beta.1
+CSS module files under `public/css/**` are different: every module URL carries a
+content hash (`?v=<sha256(output)[:16]>`), so a changed module is a new URL and
+browsers/CDNs fetch it fresh after a deploy, even though the uploaded object keeps
+the same 1-day TTL. `gothic deploy` runs the same CSS modules stage as `gothic css`
+(compiles `src/css/**` into `public/css/**` + `css_modules_gen.go`) before building
+the image; CloudFront forwards query strings by default, GCP's immutable objects are
+safe per URL, and Binary carries the files in `public/`. `Styles()` and
+`GOTHIC_ASSETS_VERSION` are unchanged.
+:::
+
 #### `infra/`: add your own cloud resources
 
 Drop top-level `.tf` (HCL) or `.tf.json` files into an `infra/` folder at
@@ -666,6 +683,11 @@ you run it under your own supervisor of choice.
   the hosting instructions the config implies.
 - Add cloud resources via `infra/` and grant the app's execution identity
   policies on them.
+:::gothic components@>=1.4.0-beta.1 middlewares@>=1.4.0-beta.1
+- Use CSS Modules in a deploy: per-page/component stylesheets under `src/css/**`
+  ship as `public/css/**` with content-hashed URLs; `deploy` builds them before
+  the image/binary.
+:::
 - Explain the validation matrix (which cache/static choices are deliverable
   per target and profile) and the pitfalls below.
 
@@ -718,6 +740,11 @@ you run it under your own supervisor of choice.
   `Host`/`Authorization`: rejected or signature-breaking.
 - Edit generated `.tf.json` under `.gothicCli/`: regenerated each deploy;
   put resources in `infra/`.
+:::gothic components@>=1.4.0-beta.1 middlewares@>=1.4.0-beta.1
+- Put `@tailwind` directives inside a CSS module (build error before deploy) or
+  expect a changed CSS module to reuse the old URL: the content hash changes its
+  `?v=` automatically.
+:::
 - Reference Gothic's internal OpenTofu resource addresses from `infra/`:
   use the `local.gothic_*` / `gothic_*` locals contract.
 - Delete the shared state bucket/lock table expecting only one stage to be
@@ -766,3 +793,8 @@ you run it under your own supervisor of choice.
 | `infra/` file rejected | Base name collides with a Gothic-generated file | Rename it; only top-level files merge |
 | A deployed project misbehaves after a mode reorder | `ServeStaticFiles` enum ordinals are baked into compiled projects (append-only) | Only append modes; never rename/reorder |
 | Config load error with only a JSON config present | Legacy v2 `gothic-config.json` | Run `gothic migrate-v3`; a `.json` beside a `.go` config is ignored |
+:::gothic components@>=1.4.0-beta.1 middlewares@>=1.4.0-beta.1
+| Build/deploy error: `@tailwind directives belong only in the global stylesheet` | `@tailwind` inside a CSS module | Move directives to `src/css/app.css`; use `@apply` in the module |
+| Build/deploy warning `[css-class-collision]` | Two plain CSS modules loaded together define the same class; last sheet wins | Rename the class in one module or use `*.module.css` + `CSSClass` |
+| A CSS module change is not visible after deploy | Stale build/manifest or CDN cached old HTML | Run `gothic css`/`gothic deploy` again; each module URL carries a content hash, so the new HTML points at a fresh URL |
+:::

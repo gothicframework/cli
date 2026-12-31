@@ -11,11 +11,12 @@ import (
 
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 
-	helpers    "github.com/gothicframework/core/render"
-	buildtools "github.com/gothicframework/cli/v4/internal/buildtools"
-	proxy      "github.com/gothicframework/cli/v4/internal/proxy"
-	routes     "github.com/gothicframework/core/router"
 	wasmhelper "github.com/gothicframework/cli/v4/internal/build"
+	buildtools "github.com/gothicframework/cli/v4/internal/buildtools"
+	"github.com/gothicframework/cli/v4/internal/cssmodules"
+	proxy "github.com/gothicframework/cli/v4/internal/proxy"
+	helpers "github.com/gothicframework/core/render"
+	routes "github.com/gothicframework/core/router"
 )
 
 // ConfigParser is the indirection that lets pkg/cli call into
@@ -95,6 +96,9 @@ type GothicCli struct {
 	BinaryManager   BinaryManager
 	Engine          DeploymentEngine
 	CDN             CDNEngine
+
+	// CSSWarnings holds the warnings from the last CSS stage run (for the MCP).
+	CSSWarnings []cssmodules.Warning
 }
 
 type CliCommands struct {

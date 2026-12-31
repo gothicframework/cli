@@ -3,8 +3,8 @@ package cmd
 import (
 	"testing"
 
-	gothic_cli "github.com/gothicframework/cli/v4/internal/cli"
 	"github.com/fsnotify/fsnotify"
+	gothic_cli "github.com/gothicframework/cli/v4/internal/cli"
 )
 
 func newTestHotReloadCommand() HotReloadCommand {
@@ -46,8 +46,20 @@ func TestShouldHandle(t *testing.T) {
 			expected: true,
 		},
 		{
-			name:     "css file is ignored",
+			name:     "css under src/css is handled",
 			path:     "src/css/app.css",
+			op:       fsnotify.Write,
+			expected: true,
+		},
+		{
+			name:     "css module under src/css is handled",
+			path:     "src/css/pages/home.css",
+			op:       fsnotify.Write,
+			expected: true,
+		},
+		{
+			name:     "css outside src/css is ignored",
+			path:     "assets/theme.css",
 			op:       fsnotify.Write,
 			expected: false,
 		},

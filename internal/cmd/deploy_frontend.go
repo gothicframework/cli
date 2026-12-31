@@ -31,7 +31,7 @@ func buildFrontEndAssets(command *DeployCommand, config *gothic_cli.Config) erro
 	if err := syncEmbeddedPublicFile(config); err != nil {
 		return err
 	}
-	if err := command.cli.Tailwind.Build(); err != nil {
+	if err := command.cli.BuildCSS(); err != nil {
 		return err
 	}
 	command.cli.Wasm.PregenerateTopicStubs()

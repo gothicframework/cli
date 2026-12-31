@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,6 +32,7 @@ import (
 	helpers "github.com/gothicframework/cli/v4/internal/build"
 	buildtools "github.com/gothicframework/cli/v4/internal/buildtools"
 	gothic_cli "github.com/gothicframework/cli/v4/internal/cli"
+	"github.com/gothicframework/cli/v4/internal/cssmodules"
 	templcache "github.com/gothicframework/core/render"
 )
 
@@ -98,6 +100,9 @@ type BuildResult struct {
 	MS          int64        `json:"ms"`
 	Raw         string       `json:"raw,omitempty"`
 	Diagnostics []Diagnostic `json:"diagnostics,omitempty"`
+	// Warnings are non-fatal stage diagnostics (for example a CSS class
+	// collision between two modules loaded on the same page).
+	Warnings []cssmodules.Warning `json:"warnings,omitempty"`
 	// NowStale lists the artifacts this build's output just invalidated, in
 	// pipeline order: e.g. "routes_gen", "wasm:/counter". The names are the
 	// stage/artifact names; a wasm entry may be per-route ("wasm:/counter")
@@ -620,6 +625,11 @@ func (c *Controller) cssFresh() bool {
 	if fi == nil {
 		return false
 	}
+	if hasCSSModules("src/css") {
+		// CSS modules keep their own hash cache and manifest; running the stage
+		// is cheap and guarantees generated URLs/outputs are current.
+		return false
+	}
 	newest := newestMtime([]string{"src"}, ".css", ".templ", ".go", ".html")
 	return !newest.After(maxTime(fi.ModTime(), c.lastOKTime(StageCSS)))
 }
@@ -633,14 +643,34 @@ func (c *Controller) bodyCSS(page string) (BuildResult, error) {
 		if err := c.CssRun(); err != nil {
 			return BuildResult{}, err
 		}
-	} else if err := c.cli.Tailwind.Build(); err != nil {
+	} else if err := c.cli.BuildCSS(); err != nil {
 		return BuildResult{}, err
 	}
 	size, err := fileSize(cssOutPath)
 	if err != nil {
 		return BuildResult{}, fmt.Errorf("stat %s after build: %w", cssOutPath, err)
 	}
-	return BuildResult{Recompiled: []Recompiled{{Path: cssOutPath, Bytes: size}}}, nil
+	return BuildResult{
+		Recompiled: []Recompiled{{Path: cssOutPath, Bytes: size}},
+		Warnings:   c.cli.CSSWarnings,
+	}, nil
+}
+
+// hasCSSModules reports whether src/css holds any module (any *.css besides
+// the global app.css entry).
+func hasCSSModules(dir string) bool {
+	found := false
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if strings.HasSuffix(d.Name(), ".css") && filepath.Base(p) != "app.css" {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
 }
 
 // ── go stage ──────────────────────────────────────────────────────────────

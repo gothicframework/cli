@@ -16,14 +16,16 @@ require (
 	github.com/gen2brain/webp v0.6.4
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/go-rod/rod v0.116.2
-	github.com/gothicframework/components v1.3.2
-	github.com/gothicframework/core v1.7.0
+	github.com/gothicframework/components v1.4.0-beta.1
+	github.com/gothicframework/core v1.8.0-beta.1
 	github.com/hashicorp/terraform-exec v0.25.2
 	github.com/joho/godotenv v1.5.1
 	github.com/modelcontextprotocol/go-sdk v1.7.0
 	github.com/nfnt/resize v0.0.0-20180221191011-83c6a9932646
 	github.com/opentofu/tofudl v0.0.1
 	github.com/spf13/cobra v1.9.1
+	github.com/tdewolff/minify/v2 v2.24.13
+	github.com/tdewolff/parse/v2 v2.8.12
 	golang.org/x/image v0.49.0
 	golang.org/x/mod v0.43.0
 	golang.org/x/net v0.65.0
@@ -87,8 +89,6 @@ require (
 	github.com/segmentio/asm v1.1.3 // indirect
 	github.com/segmentio/encoding v0.5.4 // indirect
 	github.com/spf13/pflag v1.0.6 // indirect
-	github.com/tdewolff/minify/v2 v2.24.13 // indirect
-	github.com/tdewolff/parse/v2 v2.8.12 // indirect
 	github.com/yosida95/uritemplate/v3 v3.0.2 // indirect
 	github.com/ysmood/fetchup v0.2.3 // indirect
 	github.com/ysmood/goob v0.4.0 // indirect

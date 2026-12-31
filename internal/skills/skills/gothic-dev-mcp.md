@@ -1,6 +1,6 @@
 ---
 name: gothic-dev-mcp
-description: "How to drive the dev-session MCP: navigate and act on the managed browser, probe page state, view/zoom/diff/compare renders, record video takes, run isolated parallel pages per agent, read the server trace and the dev bus, run the bounded audit, and use the build tools, a task → tool recipe for each. Also the canonical home of the dev-session protocol: the hot-reload session, its default-on MCP, the visible managed browser, and the one-session-per-machine rule. Use when verifying or inspecting work in the managed browser, or following a request or a value end to end."
+description: "How to drive the dev-session MCP: navigate and act on the managed browser, probe page state, view/zoom/diff/compare renders, record video takes, run isolated parallel pages per agent, read the server trace and the dev bus, run the bounded audit, inspect CSS Modules links and warnings, and use the build tools, a task → tool recipe for each. Also the canonical home of the dev-session protocol: the hot-reload session, its default-on MCP, the visible managed browser, and the one-session-per-machine rule. Use when verifying or inspecting work in the managed browser, or following a request or a value end to end."
 applies_to:
 ---
 
@@ -21,6 +21,12 @@ internal port (`:60714`) behind the dev proxy at **`127.0.0.1:3000`**, sets
 **It opens the managed browser VISIBLE on start**, pointed at the app, so the
 maintainer watches the app while working; agents can flip it to headless
 per session with `browser_mode`.
+
+:::gothic components@>=1.4.0-beta.1 middlewares@>=1.4.0-beta.1
+Saves under `src/css/**` also trigger the CSS modules stage synchronously before
+the app restarts and the browser reloads; `public/styles.css` stays owned by the
+Tailwind watcher.
+:::
 
 - **The Developer MCP is part of this session**: it serves
   `/_gothicframework/mcp` on the proxy, **default-on**, with an opt-out
@@ -108,6 +114,9 @@ other. Every page tool accepts an optional **`page`** label:
 | You want to… | Do this |
 |---|---|
 | Check how a page renders | `navigate` → `view` (PNG at one or more widths); `zoom` for one region by CSS selector at full resolution (pass `page: "agent-a"` to work in a parallel isolated page) |
+:::gothic components@>=1.4.0-beta.1 middlewares@>=1.4.0-beta.1
+| Verify CSS Modules | `probe` the page's `link[data-gothic-css-module]` list (one per module, hashed `?v=` href) and `getComputedStyle`; `build_css`/`sync` → read `warnings` (`css-class-collision`); the same warnings are in `.gothicCli/css-warnings.json` |
+:::
 | Fill a form and submit | `act`: ordered actions (`fill`, `click`, `hover`, `scroll`, `key`, `select`, `goto`) by CSS selector, then `view`/`zoom` the result |
 | Read a value from the page | `probe`: one read-style JS expression (default: a page-state probe) → JSON; example: `({ready: window.__gothicCoreReady})` |
 | Test a mobile layout | `set_viewport` (pin e.g. a 375px width; holds across navigations) → `view`; `compare` captures two widths side by side, cell by cell |
@@ -133,7 +142,21 @@ view/zoom   → the same form re-rendered, the error message inline under the in
 The server stayed the source of truth (the 422 carried the re-rendered form;
 see `gothic-philosophy`); the MCP proved it, stage by stage and pixel by pixel.
 
+:::gothic components@>=1.4.0-beta.1 middlewares@>=1.4.0-beta.1
+### CSS Modules workflow in the dev session
+
+- `hot-reload` watches `src/css/**`: a module save rebuilds synchronously and reloads;
+  the page only loads the modules its layout/pages/components ask for with
+  `@gothicComponents.CSSModule("path")`.
+- **Verify dedupe and scope with `probe`**:
+  - `probe` `() => Array.from(document.querySelectorAll('link[data-gothic-css-module]')).map(l => l.dataset.gothicCssModule)` → one entry per module even when a component renders several times.
+  - `probe` `() => getComputedStyle(document.querySelector('#my-el')).color` → proves the module's rule applied (or use `view`/`zoom`).
+- **Read collision warnings**: `build_css` (or `sync`) returns `warnings: [{kind:"css-class-collision", file, class, modules, message, fix}]`. A warning means two plain modules loaded together define the same class (last stylesheet wins); fix by renaming the class or moving it to `*.module.css` + `CSSClass`. Warnings never fail the build — do not ignore them.
+- **Do / Don't**: do check `warnings` after adding/editing CSS modules; do confirm only the current page's modules are linked; don't edit `public/css/**` or `css_modules_gen.go` (regenerated); don't put `@tailwind` in a module — `build_css` fails with `file:line`.
+:::
+
 ## Video recipe (only when motion matters)
+
 
 ```text
 record_start   → returns the take id
@@ -172,6 +195,11 @@ redirected).
   (`build_templ`/`build_css`/`build_wasm`/`build_go`/`sync`/`build_status`).
 - Flip the browser headless/headful browser-wide with `browser_mode`; the
   profile survives and pages reopen fresh on their next call.
+:::gothic components@>=1.4.0-beta.1 middlewares@>=1.4.0-beta.1
+- Verify CSS Modules through the MCP: `probe` the `link[data-gothic-css-module]`
+  list/computed styles, and read `warnings` from `build_css`/`sync` (or
+  `.gothicCli/css-warnings.json`) to fix class collisions.
+:::
 
 ## What the agent CANNOT do
 
@@ -188,6 +216,10 @@ redirected).
   restarts go through the developer (see *The dev session*).
 - Expect labeled pages to share cookies or DOM: each `page` is an isolated
   context. Share state through the app/server, not through another page.
+:::gothic components@>=1.4.0-beta.1 middlewares@>=1.4.0-beta.1
+- Declare a CSS module collision warning "fixed" without re-running `build_css`/`sync`
+  or `build_status`: the warning is cleared only by the next successful CSS stage.
+:::
 
 ## Pitfalls
 
@@ -202,3 +234,9 @@ redirected).
 | Two agents overwrite each other's page | They share one MCP connection and both omit `page` | Give each agent a distinct `page` label (or separate MCP connections) |
 | Behavior unchanged right after editing `ClientSideState` | The WASM stage is still running: paint-first means markup/server paint on the first reload, binaries land on the second | Wait for the second reload; `build_status` tells you when stages are fresh |
 | WASM unchanged after a toolchain or CLI update, no error | The WASM cache key is a source fingerprint: toolchain/CLI-only changes do not invalidate it | `gothic wasm clean`, then `build_wasm` (or `sync`) |
+:::gothic components@>=1.4.0-beta.1 middlewares@>=1.4.0-beta.1
+| CSS module missing/404 in the page | Module not loaded or manifest stale | Add `@gothicComponents.CSSModule("path")`; `build_css` (or `sync`) regenerates `public/css/**` + manifest |
+| Repeated component, repeated CSS only once | Expected: per-request dedupe renders a single `<link>` | Verify with `probe`; no action |
+| `build_css` returns `warnings` with `css-class-collision` | Two plain modules loaded together define the same class | Rename the class in one module or use `*.module.css` + `CSSClass` |
+| `build_css` fails with `@tailwind directives belong only in the global stylesheet` | `@tailwind` inside a module | Move directives to `src/css/app.css`; use `@apply` in the module |
+:::

@@ -42,6 +42,7 @@ node_modules
 tmp
 optimize/*
 public/styles.css
+public/css/
 public/wasm/
 .gothicCli/
 infra/.tofu/
@@ -101,7 +102,8 @@ var DefaultCLIData = GothicCliData{
 		// layout files
 		"src/layouts/layout.templ": srcFolder,
 		// css files
-		"src/css/app.css": srcFolder,
+		"src/css/app.css":         srcFolder,
+		"src/css/pages/index.css": srcFolder,
 		// component files
 		"src/components/helloWorld.templ":   srcFolder,
 		"src/components/lazyLoad.templ":     srcFolder,
@@ -128,6 +130,7 @@ var DefaultCLIData = GothicCliData{
 		"src/api",
 		"src/components",
 		"src/css",
+		"src/css/pages",
 		"src/layouts",
 		"src/pages",
 		"src/routes",

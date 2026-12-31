@@ -1,6 +1,6 @@
 ---
 name: gothic-pages
-description: "The complete page manual: templ markup and the integration contract, routes with the STATIC/ISR/DYNAMIC cache ladder and BFF endpoints, htmx 4 server round-trips, WASM client state (observables, topics, typed fetch), responsive Tailwind styling, and the built-in optimization kit. Use when building or editing any page, route, htmx form, WASM component, or responsive layout."
+description: "The complete page manual: templ markup and the integration contract, routes with the STATIC/ISR/DYNAMIC cache ladder and BFF endpoints, htmx 4 server round-trips, WASM client state (observables, topics, typed fetch), responsive Tailwind styling, CSS Modules (per-page/component stylesheets, CSSModule, scoped *.module.css + CSSClass, collision warnings), and the built-in optimization kit. Use when building or editing any page, route, htmx form, WASM component, responsive layout, or CSS module."
 applies_to: "core@>=1.0.0,<2.0.0 components@>=1.0.0 middlewares@>=1.3.0"
 ---
 
@@ -1175,6 +1175,81 @@ JavaScript: the style state sits in the same HTML that htmx reads and
 WASM manipulates, which is the framework's whole stance
 (`gothic-philosophy`).
 
+:::gothic components@>=1.4.0-beta.1 middlewares@>=1.4.0-beta.1
+For CSS that does not belong inline (complex selectors, keyframes, per-page or
+per-component rules), **CSS Modules** ship the file-per-module workflow in the
+next subsection: still zero JavaScript, one content-hashed stylesheet per
+module, loaded only where a page or component asks for it.
+:::
+
+### CSS Modules: per-page and per-component stylesheets
+
+:::gothic components@>=1.4.0-beta.1 middlewares@>=1.4.0-beta.1
+Tailwind utilities are the default style layer. When a page or component needs
+real CSS (complex selectors, animations, design tokens), put it in its own file
+under `src/css/` and load it exactly where it is used:
+
+```text
+src/css/app.css                  → public/styles.css                     (global Tailwind entry, linked by Styles())
+src/css/pages/home.css           → public/css/pages/home.css?v=<hash>     (plain module)
+src/css/pages/scoped.module.css  → public/css/pages/scoped.module.css?v=<hash> (opt-in scoped module)
+```
+
+- Any `*.css` under `src/css/**` (any subfolder) is a module; `gothic css`,
+  `gothic build`, `hot-reload`, and `deploy` compile it automatically. Output
+  mirrors the path under `public/css/` with a content-hash query
+  (`?v=<sha256(output)[:16]>`), so browsers and CDNs fetch fresh CSS after a
+  deploy while unchanged modules stay cached.
+- Load a module with `@gothicComponents.CSSModule("<path relative to src/css>")`
+  in a layout, page, or component. It renders the stylesheet `<link>`; the same
+  module is emitted once per response even when the component appears several
+  times.
+- Write classes normally in the markup — no binding or helper is needed. Plain
+  CSS is minified in Go; `@apply`, `theme()`, `config()`, `@screen`,
+  `@responsive`, `@variants`, `@import`, and `@layer base|components|utilities`
+  route the file through Tailwind. `@tailwind` directives stay ONLY in
+  `src/css/app.css`; putting them in a module fails the build with `file:line`.
+
+```css
+/* src/css/pages/home.css */
+.home-title { font-size: clamp(2rem, 5vw, 3.25rem); font-weight: 800; }
+.home-kicker { @apply font-mono text-[11px] uppercase tracking-[0.28em] text-pink-400; }
+```
+
+```templ
+@gothicComponents.CSSModule("pages/home.css")
+<h1 class="home-title">Welcome</h1>
+<p class="home-kicker">News</p>
+```
+
+- **Collision warning**: plain modules share the class namespace. When two
+  modules loaded together by the same template tree (directly, through the
+  layout, or through referenced components) define the same class, the build
+  prints an English warning (`warning [css-class-collision] ...`) and writes
+  `.gothicCli/css-warnings.json`; the MCP `build_css`/`sync` result carries the
+  same `warnings`. It warns, never fails — rename the class or use a scoped
+  module.
+- **Opt-in class scoping**: name the file `*.module.css` to hash local classes
+  and `@keyframes`; `composes` (local, cross-module `from "./other.module.css"`,
+  or `from global`) and `:global(...)` work. Read the generated class with
+  `gothicComponents.CSSClass("pages/scoped.module.css", "title", "extra-class")`
+  (returns a string, extra Tailwind classes allowed);
+  `LookupCSSClass(module, class)` returns `(string, error)` for computed names.
+  Literal `CSSModule(...)` / `CSSClass(...)` calls in `.templ` are validated at
+  build time (`file:line` on typos); `@import` inside `*.module.css` is rejected.
+- **Do / Don't**:
+  - Do colocate each stylesheet with the page or component that owns it and load
+    it with `CSSModule`; don't put page-specific CSS in `app.css`.
+  - Do keep `@tailwind base/components/utilities` in `app.css`; don't repeat
+    `@tailwind` or global resets inside a module.
+  - Do rename the class when a collision warning fires (or move it to
+    `*.module.css`); don't rely on which stylesheet happens to load last.
+  - Do treat `CSSModule`/`CSSClass` names as static template wiring; don't pass
+    user-controlled values to them (use `LookupCSSClass` for dynamic names).
+  - Do let an htmx fragment repeat a module's `<link>` (same immutable `?v=`
+    URL is fetched once); don't hand-duplicate the same stylesheet link.
+:::
+
 ### The two breakpoint ladders
 
 **What the CSS keys off, Tailwind's defaults (mobile-first):** base
@@ -1243,6 +1318,9 @@ database relief, or SEO. The detail lives in the sections above.
 | `src/api/` BFF routes | One URL, every consumer: exact JSON shapes built server-side, aggregation without fragile cross-origin calls | Routes and caching |
 | Custom 404 | A not-found component rendered in place, not a redirect | Routes and caching |
 | `OptimizedImage` | Instant paint (blurred placeholder → original swap) and LCP priority, an SEO input | The markup language: templ |
+:::gothic components@>=1.4.0-beta.1 middlewares@>=1.4.0-beta.1
+| CSS Modules | Per-page/component stylesheets under `src/css/**`, content-hashed `?v=` URLs, loaded with `CSSModule`; collision warnings | Responsive styling: CSS Modules |
+:::
 | Built-in preload | Nav clicks land on a warm cache: STATIC navigation becomes near-instant | htmx: the server round-trip |
 
 ## What the agent CAN do
@@ -1259,6 +1337,14 @@ database relief, or SEO. The detail lives in the sections above.
 - Style with Tailwind utilities directly in templ markup, mobile-first,
   plus templ's conditional style expressions (`templ.KV`) when a value is
   genuinely computed; configure the project's `tailwind.config.js`.
+:::gothic components@>=1.4.0-beta.1 middlewares@>=1.4.0-beta.1
+- Add CSS Modules for per-page/component CSS: create `src/css/<path>.css`, load it
+  with `@gothicComponents.CSSModule("<path>")` in a layout/page/component, and use
+  plain class names; use `*.module.css` + `CSSClass("module", "class", extras...)`
+  when classes need automatic scope.
+- Read `.gothicCli/css-warnings.json` (or the MCP `build_css`/`sync` `warnings`)
+  after CSS edits and resolve every `css-class-collision` before shipping.
+:::
 - Choose route types per page with the cache ladder's consequences in
   mind; set `Type` explicitly on every route and `RevalidateInSec` (positive)
   on ISR routes.
@@ -1411,6 +1497,17 @@ database relief, or SEO. The detail lives in the sections above.
   after switching headless/headful (`gothic-dev-mcp`).
 - Move style state into a stylesheet runtime or JS style objects:
   utilities in markup, class/style toggles through the helpers.
+:::gothic components@>=1.4.0-beta.1 middlewares@>=1.4.0-beta.1
+- Put `@tailwind` directives inside a CSS module: build error naming the file and
+  line — keep them in `src/css/app.css` and use `@apply` in the module.
+- Use `@import` inside a `*.module.css` file: rejected; use `composes ... from
+  "./other.module.css"` or put global imports in `src/css/app.css`.
+- Hand-edit `css_modules_gen.go`, `public/css/**`, or `.gothicCli/css-cache.json`:
+  regenerate with `gothic css` / `gothic build`.
+- Pass request/user-controlled values to `CSSModule(...)` or `CSSClass(...)`:
+  they are static template names validated at build; use `LookupCSSClass` and handle
+  the error for computed names.
+:::
 
 ## Pitfalls
 
@@ -1448,6 +1545,13 @@ database relief, or SEO. The detail lives in the sections above.
 | WASM unchanged after a toolchain or CLI update, no error | The cache key is a source fingerprint: toolchain-only changes do not invalidate it | `gothic wasm clean` + `gothic wasm` |
 | The UI freezes while data loads (buttons dead) | Blocking `Fetch` on the interaction path | `FetchChan`/`FetchAsync`, or `go func()` around it |
 | Build error mentioning a package-level var/init | `ClientSideState` reached a `var`/`init()` | Use `const`/pure `func`; state → Topic |
+:::gothic components@>=1.4.0-beta.1 middlewares@>=1.4.0-beta.1
+| CSS module styles missing | Module never compiled or not loaded | Add `@gothicComponents.CSSModule("path")`; run `gothic css` (or `build_css`) and check `public/css/...` |
+| Build error: `@tailwind directives belong only in the global stylesheet` | `@tailwind` inside a module | Move the directives to `src/css/app.css`; use `@apply` in the module |
+| Terminal/MCP warning `[css-class-collision]` | Two plain modules loaded together define the same class; last stylesheet wins | Rename the class in one module or move it to a `*.module.css` + `CSSClass` |
+| Build error `unknown CSS module` / `unknown class in that module` | Typo in a literal `CSSModule("...")`/`CSSClass("...", "...")` in `.templ` | Fix the path/class; the error names `file:line` |
+| Two copies of a component, one stylesheet | Expected: `CSSModule` dedupes `<link>` per response | Nothing; verify one `link[data-gothic-css-module]` for the module |
+:::
 | Two placements fight over the same DOM node | DOM writes outside the scope helpers, or a missing `[data-gothic-scope]` | Use `SetText`/`SetAttr`/… inside `ClientSideState` |
 | State gone after navigation | Per-placement state without a durable key | `DurableObserve` + stable `data-gothic-durable-key`, or a Topic |
 | Topic publish never received | Topic name mismatched, or the accessor never called in `ClientSideState` | Match `TopicConfig.Name` exactly; call the typed accessor (it auto-registers) |

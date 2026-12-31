@@ -227,7 +227,9 @@ func writeFakeTailwind(t *testing.T, ok bool) string {
 		exit = "1"
 	}
 	path := filepath.Join(t.TempDir(), "faketailwind")
-	script := "#!/bin/sh\nexit " + exit + "\n"
+	// When the call carries -o <file>, touch that output so the CSS stage can
+	// read the compiled file; failures still exit non-zero without writing.
+	script := "#!/bin/sh\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift; fi\n  shift\ndone\nif [ -n \"$out\" ]; then printf '/* fake tailwind */' > \"$out\"; fi\nexit " + exit + "\n"
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake tailwind: %v", err)
 	}

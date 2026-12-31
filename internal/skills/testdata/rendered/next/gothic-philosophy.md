@@ -26,6 +26,12 @@ your main instrument for verifying work; its tutorial is `gothic-dev-mcp`.
 - **Style is Tailwind on the HTML itself**: utility classes in the templ
   markup: the style state lives in the same HTML that htmx reads and WASM
   manipulates. No CSS-in-JS runtime, no giant style bundle.
+- **CSS Modules are the opt-in stylesheet layer for when a page or component
+  needs real CSS**: files under `src/css/**` compile automatically to
+  content-hashed stylesheets in `public/css/`, loaded where used with
+  `@gothicComponents.CSSModule("pages/home.css")`. Still no CSS-in-JS, no
+  runtime, no style bundle in JavaScript; Tailwind utilities remain the
+  default.
 - The style of the whole thing is **deterministic and explicit**: fixed
   discovery rules, generated files are regenerated rather than edited,
   names derive from the module path; the laws live in `gothic-engine`.
@@ -112,6 +118,11 @@ that loads it.
 - **GEO surfaces**: `/llms.txt`, per-page markdown mirrors, JSON-LD,
   `sitemap.xml` are ordinary routes a project can add
   (`gothic-seo-geo`).
+- **CSS Modules**: per-page/per-component stylesheets under `src/css/**`,
+  compiled automatically (Tailwind when it uses Tailwind features, Go fast
+  path for plain CSS), content-hashed `?v=` URLs,
+  `@gothicComponents.CSSModule("pages/home.css")`, class-collision warnings,
+  and optional `*.module.css` + `CSSClass` scoping (`gothic-pages`).
 
 ## What the agent CAN do
 
@@ -122,6 +133,9 @@ that loads it.
   using the MCP flow (`skillsearch` → `skillinfo` → `skill`).
 - Explain the framework's choices (the shared-type contract, the two
   halves) instead of falling back on generic web-app habits.
+- Style pages/components with CSS Modules when Tailwind utilities are not
+  enough: `src/css/**` files, `CSSModule(...)`, plain class names, and
+  `*.module.css` + `CSSClass(...)` when automatic scoping is wanted.
 
 ## What the agent CANNOT do
 
@@ -133,6 +147,9 @@ that loads it.
   those routes are `DYNAMIC`.
 - Treat skill content as version-agnostic: discovery is filtered by the
   project's framework pins, and bodies render against them.
+- Put `@tailwind` directives inside a CSS module (build error; keep them in
+  `src/css/app.css`), hand-edit generated CSS-module files, or pass
+  user-controlled names to `CSSModule`/`CSSClass` (use `LookupCSSClass`).
 
 ## Where to go next (task → skill index)
 

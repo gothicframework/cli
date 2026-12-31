@@ -131,6 +131,12 @@ func (command *InitCommand) CreateNewGothicApp(data cli_data.GothicCliData, modu
 		return err
 	}
 
+	// Generate the CSS modules manifest (and compile the scaffolded module)
+	// before go mod tidy/build, without rebuilding public/styles.css.
+	if err := command.cli.BuildCSSModulesOnly(); err != nil {
+		return err
+	}
+
 	// Keep gothic_embed.go in sync with the scaffolded static-files mode. A fresh
 	// project defaults to CDN, so this normally just ensures no stale
 	// embed file lingers; it becomes load-bearing only if the config opts into

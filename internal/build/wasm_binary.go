@@ -46,8 +46,8 @@ const (
 // <semver>-gothic.<n> (e.g. "0.41.1-gothic.1"). A version matching this pattern
 // is downloaded from the fork; every other version comes from upstream. The
 // convention is the ONLY routing signal — nothing is hardcoded to a specific
-// patch — so a future 0.43.0-gothic.1 routes to the fork automatically while a
-// bare official 0.43.0 stays on upstream.
+// patch — so a future 0.45.0-gothic.1 routes to the fork automatically while a
+// bare official 0.45.0 stays on upstream.
 var gothicPatchedVersion = regexp.MustCompile(`^\d+\.\d+\.\d+-gothic\.\d+$`)
 
 // tinyGoReleaseBaseURL returns the GitHub "releases/download" base the TinyGo

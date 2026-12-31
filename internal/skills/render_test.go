@@ -269,11 +269,24 @@ func TestRenderIsDeterministic(t *testing.T) {
 	}
 }
 
-// TestEmbeddedBodiesHaveNoBlocks pins down the current corpus shape: no
-// version blocks yet, so rendering with any pin matrix must return the body
-// byte for byte. When blocks are introduced into a skill, this test asserts
-// the bodies still scan cleanly.
-func TestEmbeddedBodiesHaveNoBlocks(t *testing.T) {
+// TestEmbeddedBodiesVersionBlocks pins the current corpus shape: the
+// CSS Modules feature content is version-gated behind components/middlewares
+// >= v1.4.0-beta.1. Rendering with older pins drops those blocks; rendering
+// with the beta pins (or an empty pin matrix) includes them.
+func TestEmbeddedBodiesVersionBlocks(t *testing.T) {
+	wantBlocks := map[string]int{
+		"gothic-config-deploy": 5,
+		"gothic-dev-mcp":       6,
+		"gothic-engine":        4,
+		"gothic-pages":         6,
+		"gothic-philosophy":    4,
+		"gothic-seo-geo":       0,
+	}
+	betaPins := map[string]string{
+		"core":        "v1.7.0",
+		"components":  "v1.4.0-beta.1",
+		"middlewares": "v1.4.0-beta.1",
+	}
 	for _, name := range allNames {
 		sk := embedded[name]
 		blocks, err := scanVersionBlocks(strings.Split(sk.body, "\n"))
@@ -281,18 +294,40 @@ func TestEmbeddedBodiesHaveNoBlocks(t *testing.T) {
 			t.Errorf("skill %q: body has a malformed version block: %v", name, err)
 			continue
 		}
-		if len(blocks) != 0 {
-			t.Errorf("skill %q: body carries %d version blocks; update this expectation with the skill", name, len(blocks))
+		if len(blocks) != wantBlocks[name] {
+			t.Errorf("skill %q: body carries %d version blocks, want %d", name, len(blocks), wantBlocks[name])
 		}
-		for _, pins := range []map[string]string{nil, fullPins} {
-			rendered, err := Render(sk.body, pins)
-			if err != nil {
-				t.Errorf("skill %q: Render failed: %v", name, err)
-				continue
+		oldRendered, err := Render(sk.body, fullPins)
+		if err != nil {
+			t.Errorf("skill %q: Render(old pins) failed: %v", name, err)
+			continue
+		}
+		newRendered, err := Render(sk.body, betaPins)
+		if err != nil {
+			t.Errorf("skill %q: Render(beta pins) failed: %v", name, err)
+			continue
+		}
+		baseline, err := Render(sk.body, nil)
+		if err != nil {
+			t.Errorf("skill %q: Render(nil pins) failed: %v", name, err)
+			continue
+		}
+		if len(blocks) == 0 {
+			for _, got := range []string{oldRendered, newRendered, baseline} {
+				if got != sk.body {
+					t.Errorf("skill %q: Render changed a block-free body", name)
+				}
 			}
-			if rendered != sk.body {
-				t.Errorf("skill %q: Render changed a block-free body", name)
-			}
+			continue
+		}
+		if oldRendered == sk.body || strings.Contains(oldRendered, "CSSModule") {
+			t.Errorf("skill %q: old pins should drop the CSS Modules blocks", name)
+		}
+		if newRendered == sk.body || !strings.Contains(newRendered, "CSSModule") {
+			t.Errorf("skill %q: beta pins should render the CSS Modules blocks", name)
+		}
+		if baseline == sk.body || !strings.Contains(baseline, "CSSModule") {
+			t.Errorf("skill %q: empty pin matrix should render every block (baseline)", name)
 		}
 	}
 }

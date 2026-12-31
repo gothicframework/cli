@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	gothic_cli "github.com/gothicframework/cli/v4/internal/cli"
 	"github.com/fsnotify/fsnotify"
+	gothic_cli "github.com/gothicframework/cli/v4/internal/cli"
 )
 
 // TestHotReloadFullPathWithSeams drives HotReload all the way through the banner
@@ -131,13 +131,13 @@ func TestHandleWatchEventIgnoresIrrelevant(t *testing.T) {
 	}
 	defer watcher.Close()
 
-	cmd.handleWatchEvent(watcher, fsnotify.Event{Name: "src/css/app.css", Op: fsnotify.Write})
+	cmd.handleWatchEvent(watcher, fsnotify.Event{Name: "assets/theme.css", Op: fsnotify.Write})
 
 	cmd.debounceMu.Lock()
 	armed := cmd.debounceTimer != nil
 	cmd.debounceMu.Unlock()
 	if armed {
-		t.Error("expected handleWatchEvent to ignore a css change")
+		t.Error("expected handleWatchEvent to ignore a css change outside src/css")
 	}
 }
 
