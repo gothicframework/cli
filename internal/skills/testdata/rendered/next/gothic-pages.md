@@ -1240,6 +1240,38 @@ src/css/pages/scoped.module.css  → public/css/pages/scoped.module.css?v=<hash>
   - Do let an htmx fragment repeat a module's `<link>` (same immutable `?v=`
     URL is fetched once); don't hand-duplicate the same stylesheet link.
 
+#### Where CSS lives: app.css vs modules
+
+`src/css/app.css` is loaded by every page through `Styles()`; treat it as the
+small global base, not a shared bucket. Put each rule in the smallest owner
+that needs it:
+
+| Location | Put here | Loaded by |
+|---|---|---|
+| `src/css/app.css` | `@tailwind` directives, font faces/global imports, `:root` design tokens and base element styles used by every page | every page (`Styles()`) |
+| `src/css/shared/*.css` | rules shared by a layout or a family of pages (header, footer, shell) | that layout with `CSSModule` |
+| `src/css/pages/<page>.css` | page-only selectors, grids and animations | that page with `CSSModule` |
+| `src/css/components/<name>.css` | styles owned by one reusable component | the component with `CSSModule` (deduped per response) |
+| `src/css/**/*.module.css` | scoped local classes, `@keyframes` and `composes` | wherever `CSSModule` + `CSSClass` are used |
+
+- **Keep `app.css` small**: before adding a rule there, ask whether every page
+  needs it. Resets, tokens and element defaults belong there; a page, layout or
+  component rule goes in its own module. Two pages sharing a rule is not a
+  reason to load it on every page — put it in a `shared/` module loaded by the
+  layout they share.
+- **Split by owner, not by file size**: one module per page or component (plus
+  `shared/` for the shell). Split a module when it holds unrelated features or
+  when only one consumer needs part of it; avoid catch-all files like `misc.css`
+  or `common.css`.
+- **Let Tailwind carry layout**: spacing, sizing, colors and responsive
+  breakpoints stay in templ classes; use a module for what utilities express
+  poorly (complex selectors, `@keyframes`, multi-step `@apply` compositions).
+- **No weight budget is enforced by the framework**: the CSS payload is
+  `public/styles.css` plus the module files linked by the page. After adding a
+  module, confirm the loaded set with the MCP `probe`
+  (`document.querySelectorAll('link[data-gothic-css-module]')`); each module's
+  `?v=` content hash changes only when its own source changes.
+
 ### The two breakpoint ladders
 
 **What the CSS keys off, Tailwind's defaults (mobile-first):** base

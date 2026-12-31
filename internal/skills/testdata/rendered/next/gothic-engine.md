@@ -56,8 +56,12 @@ everything under `public/css/`, and the build state under `.gothicCli/`
 ### CSS Modules contract
 
 - **Layout**: `src/css/app.css` is the global Tailwind entry (`public/styles.css`,
-  linked by `@gothicComponents.Styles()`); every other `*.css` under `src/css/**`
-  is a module compiled to `public/css/<same path>.css` with a content-hash URL
+  linked by `@gothicComponents.Styles()`) and holds only site-wide base CSS:
+  `@tailwind` directives, tokens, resets and element defaults. Page, component
+  and layout rules live in their owning module under `src/css/**` (`pages/`,
+  `components/`, `shared/`) and load only where their owner calls `CSSModule`.
+  Every other `*.css` under `src/css/**` is a module compiled to
+  `public/css/<same path>.css` with a content-hash URL
   `?v=<sha256(output)[:16]>`.
 - **No Tailwind directives in modules**: `@tailwind` belongs only in `app.css`; a
   module that uses it fails the build with `file:line`. `@apply`, `theme()`,

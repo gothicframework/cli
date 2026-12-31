@@ -32,6 +32,11 @@ your main instrument for verifying work; its tutorial is `gothic-dev-mcp`.
   `@gothicComponents.CSSModule("pages/home.css")`. Still no CSS-in-JS, no
   runtime, no style bundle in JavaScript; Tailwind utilities remain the
   default.
+- **Global CSS is the base; local CSS is owned**: `src/css/app.css` keeps only
+  the Tailwind entry, tokens, resets and element defaults every page needs.
+  Page and component rules live in their own module loaded only by that owner;
+  shared shell rules go in a `shared/` module loaded by the layout, not in
+  `app.css`.
 - The style of the whole thing is **deterministic and explicit**: fixed
   discovery rules, generated files are regenerated rather than edited,
   names derive from the module path; the laws live in `gothic-engine`.
