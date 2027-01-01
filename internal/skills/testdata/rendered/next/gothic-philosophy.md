@@ -120,6 +120,11 @@ that loads it.
 - **Custom 404**: a catch-all in `main.go` renders your own not-found page.
 - **BFF routes**: `src/api/` endpoints with the same cache ladder; one URL
   serves the page's WASM, vendored JS and external clients.
+- **Cancellable Fetch**: `FetchCancelable`, `FetchContext`, `FetchChanContext`,
+  `FetchAsyncContext`, and `FetchAsyncCancelable` cancel an in-flight request
+  and settle exactly one terminal `FetchResult`; sentinels `ErrFetchCancelled`
+  and `ErrFetchTimeout` (`gothic-pages`).
+
 - **GEO surfaces**: `/llms.txt`, per-page markdown mirrors, JSON-LD,
   `sitemap.xml` are ordinary routes a project can add
   (`gothic-seo-geo`).
@@ -138,6 +143,9 @@ that loads it.
   using the MCP flow (`skillsearch` → `skillinfo` → `skill`).
 - Explain the framework's choices (the shared-type contract, the two
   halves) instead of falling back on generic web-app habits.
+- Cancel in-flight fetches explicitly or with a context/deadline when the user
+  changes course, and join the worker on the terminal result.
+
 - Style pages/components with CSS Modules when Tailwind utilities are not
   enough: `src/css/**` files, `CSSModule(...)`, plain class names, and
   `*.module.css` + `CSSClass(...)` when automatic scoping is wanted.

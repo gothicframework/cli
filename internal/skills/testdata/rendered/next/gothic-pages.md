@@ -762,6 +762,13 @@ below.
   `TriggerDownload`, `GetFileBytes` (reads a file input), `Fetch` /
   `FetchAsync` / `FetchChan` (the `Response`: `Text`/`Bytes`/`OK`/
   `MapAny`), `LocalStorage*` / `SessionStorage*` / `Cookie*`.
+- **Cancellable Fetch**: `FetchCancelable(url, cfg...) *FetchHandle`
+  (`Cancel()`, `Result <-chan FetchResult`), `FetchChanContext(ctx, url, cfg...)`,
+  `FetchContext(ctx, url, cfg...)`, `FetchAsyncContext(ctx, url, cfg, done)`,
+  `FetchAsyncCancelable(url, cfg, done) *FetchHandle`; sentinels
+  `ErrFetchCancelled` / `ErrFetchTimeout`; `FetchContextSignal` (any
+  `context.Context` satisfies it).
+
 - **Typed JSON (no reflection)**: `Decode[T]` / `Encode[T]` are rewritten
   at build time into straight-line code; `NewEncoder`/`NewDecoder` are the
   raw little-endian binary codec the topic codegen drives.
@@ -1095,22 +1102,65 @@ N, collect N (`Promise.allSettled`), composes with `select`. Every
 calling scope: **in-flight requests abort automatically on teardown**;
 nothing to wire.
 
-**Need to cancel a request yourself and wait for it to settle?** Use
-`FetchCancelable(url, cfg...) *FetchHandle`: `h.Cancel()` is idempotent and
-safe from any goroutine/callback, and `<-h.Result` yields exactly one
-`FetchResult` for success, failure, explicit cancel, context cancel/deadline,
-scope teardown, or instance halt. Context-powered variants:
-`FetchChanContext(ctx, url, cfg...)`, blocking `FetchContext(ctx, url, cfg...)`,
-and callback `FetchAsyncContext(ctx, url, cfg, done)` (any `context.Context`
-works); `FetchAsyncCancelable(url, cfg, done) *FetchHandle` is the callback
-shape with a cancel handle. Callback `done` runs once in the calling scope and
-is suppressed on scope teardown/instance halt (the handle `Result` still settles
-with `ErrFetchCancelled`). On cancellation `res.Err` is `ErrFetchCancelled`
-or `ErrFetchTimeout` (`errors.Is`); cancellation aborts the real
-`AbortController`, releases callbacks, works pre-dispatch (including while AWS
-body signing is pending, issuing no fetch), and is a local acknowledgment — not
-proof the server stopped processing. `Fetch`/`FetchAsync`/`FetchChan` are
-unchanged.
+#### Cancellable Fetch: explicit Cancel, context, and one terminal result
+
+Use the cancellable forms when the user can abandon a request (a route change,
+a modal closed, a stalled asset) or when a worker must wait for the request to
+actually abort before joining. Every cancellable request settles with
+**exactly one** terminal `FetchResult` for success, transport failure, explicit
+cancel, context cancel/deadline, component scope teardown (even while sibling
+scopes keep the instance alive), and whole-instance halt.
+
+```go
+// Handle: Cancel() is idempotent, nil-safe and callable from any goroutine/callback.
+h := FetchCancelable("/api/slow", FetchConfig{Method: "GET"})
+h.Cancel()
+res := <-h.Result
+if errors.Is(res.Err, ErrFetchCancelled) {
+    // local abort + cleanup acknowledged; safe to join the worker
+}
+
+// Context forms: any context.Context satisfies FetchContextSignal.
+ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+defer cancel()
+res := <-FetchChanContext(ctx, "/api/slow")   // channel
+resp, err := FetchContext(ctx, "/api/slow")   // blocking
+
+// Callback forms: done runs once in the calling scope.
+FetchAsyncContext(ctx, "/api/slow", FetchConfig{}, func(resp Response, err error) {
+    if errors.Is(err, ErrFetchTimeout) { /* deadline expired */ }
+})
+h2 := FetchAsyncCancelable("/api/slow", FetchConfig{}, func(resp Response, err error) {
+    if errors.Is(err, ErrFetchCancelled) { /* explicit Cancel */ }
+})
+h2.Cancel()
+```
+
+`res.Err` is `ErrFetchCancelled` (explicit cut, cancelled context, scope
+teardown, instance halt) or `ErrFetchTimeout` (context deadline), compared with
+`errors.Is`; ordinary transport failure is neither. Cancellation is a **local**
+acknowledgment: it aborts the request's real `AbortController`, releases pending
+callbacks, and deregisters the scope hook. It is not proof the remote server
+stopped processing or that the socket closed.
+
+- **Do / Don't**:
+  - Do use `FetchCancelable` when a separate control (button, route change)
+    triggers cancellation; do call `h.Cancel()` directly instead of racing a
+    timeout channel and abandoning the underlying transfer.
+  - Do use `FetchAsyncCancelable` (or `FetchChanContext`) when a worker must
+    observe cancellation after unmount; `FetchAsyncContext`'s `done` is
+    intentionally suppressed on teardown, while `h.Result` still settles.
+  - Do compare `res.Err` with `errors.Is(..., ErrFetchCancelled)` /
+    `ErrFetchTimeout`; don't string-match browser abort messages.
+  - Don't use blocking `Fetch`/`FetchContext` on the interaction path when the
+    UI must stay responsive; use `FetchChanContext`/`FetchAsyncContext` or a
+    goroutine.
+  - Don't expect `Fetch`, `FetchAsync`, or `FetchChan` to accept a context or
+    deliver a terminal result on teardown; they keep automatic abort-on-unmount
+    only — use the cancellable forms when the caller must observe cancellation.
+  - Don't treat a cancellation result as proof the server stopped processing;
+    it acknowledges local abort and cleanup only.
+
 
 `resp.MapAny()` is the untyped read of a JSON body: object →
 `map[string]any`, number → `float64`; never panics; requires a JSON
@@ -1433,6 +1483,11 @@ database relief, or SEO. The detail lives in the sections above.
   the server can read).
 - Fetch from WASM callbacks and inspect status/headers/body via the
   structured `Response`.
+- Cancel a specific in-flight fetch explicitly or via a context/deadline and
+  wait for its terminal result: use `FetchCancelable` (handle),
+  `FetchChanContext`, `FetchContext`, `FetchAsyncContext`, or
+  `FetchAsyncCancelable`; check `errors.Is(err, ErrFetchCancelled|ErrFetchTimeout)`.
+
 - Send JSON (via `Encode[T]` + `FetchConfig.BodyBytes`) and binary
   bodies; upload files (`GetFileBytes`, chunked with `Content-Range`);
   serve downloads with a plain anchor + route (no client code).
@@ -1511,6 +1566,14 @@ database relief, or SEO. The detail lives in the sections above.
   bare-global callback collides across shared scopes.
 - Treat `Fetch`'s result as a string: it returns `(Response, error)`;
   read via `resp.Text()`/`resp.Bytes()`.
+- Expect the old `Fetch`/`FetchAsync`/`FetchChan` to accept a `Cancel` or
+  context, or to deliver a result after scope teardown; use the cancellable
+  forms for that.
+- Expect `FetchAsyncContext`'s `done` to run after unmount/halt; use
+  `FetchAsyncCancelable` and read `h.Result` when a worker must join.
+- Abandon a stalled request by dropping the goroutine/timeout only: the fetch
+  stays alive; call `Cancel`/cancel the context and wait for the terminal result.
+
 - Decode with an inferred or non-struct type argument: build error.
 - Put a DTO in a package that (transitively) imports `net/http`: TinyGo
   build failure. Use a leaf `net/http`-free package.
@@ -1577,6 +1640,13 @@ database relief, or SEO. The detail lives in the sections above.
 | The default render flashes for a frame before the data arrives | WASM still booting: the SSR default paints first | Normal by design: the online gate replays durable/topic state before the component goes live |
 | WASM unchanged after a toolchain or CLI update, no error | The cache key is a source fingerprint: toolchain-only changes do not invalidate it | `gothic wasm clean` + `gothic wasm` |
 | The UI freezes while data loads (buttons dead) | Blocking `Fetch` on the interaction path | `FetchChan`/`FetchAsync`, or `go func()` around it |
+| Fetch still in flight after the user cancelled or navigated away | Called `Fetch`/`FetchAsync`/`FetchChan` (automatic abort only, no caller Cancel) | Use `FetchCancelable`, `FetchChanContext`, `FetchContext`, `FetchAsyncContext`, or `FetchAsyncCancelable`; cancel and await the terminal result |
+| Waiting on `<-FetchChan` hangs after unmount | Old `FetchChan` does not deliver a result on teardown | Use `FetchCancelable` handle or `FetchChanContext`; the sentinel arrives as `ErrFetchCancelled` |
+| `FetchAsyncContext` callback never runs on unmount | `done` is suppressed after teardown by design | Use `FetchAsyncCancelable` and read `h.Result` to join the worker |
+| Comparing abort errors by string (`AbortError: ...`) | Browser/transport messages vary | Compare sentinels with `errors.Is(res.Err, ErrFetchCancelled)` / `ErrFetchTimeout` |
+| Pre-dispatch cancel test never reaches `fetch` | AWS body hashing was pending and cancellation arrived first | Pre-dispatch cancel issues no request by contract; resolve the hash or use a GET first |
+| Old skill example passes `context.Context` to `Fetch` | Compile error: old Fetch has no context parameter | Use `FetchContext(ctx, url, cfg...)` or `FetchChanContext(ctx, url, cfg...)` |
+
 | Build error mentioning a package-level var/init | `ClientSideState` reached a `var`/`init()` | Use `const`/pure `func`; state → Topic |
 | CSS module styles missing | Module never compiled or not loaded | Add `@gothicComponents.CSSModule("path")`; run `gothic css` (or `build_css`) and check `public/css/...` |
 | Build error: `@tailwind directives belong only in the global stylesheet` | `@tailwind` inside a module | Move the directives to `src/css/app.css`; use `@apply` in the module |

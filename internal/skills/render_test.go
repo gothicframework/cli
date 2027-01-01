@@ -278,8 +278,8 @@ func TestEmbeddedBodiesVersionBlocks(t *testing.T) {
 		"gothic-config-deploy": 5,
 		"gothic-dev-mcp":       6,
 		"gothic-engine":        4,
-		"gothic-pages":         7,
-		"gothic-philosophy":    4,
+		"gothic-pages":         11,
+		"gothic-philosophy":    6,
 		"gothic-seo-geo":       0,
 	}
 	betaPins := map[string]string{
