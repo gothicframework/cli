@@ -1101,6 +1101,25 @@ N, collect N (`Promise.allSettled`), composes with `select`. Every
 calling scope: **in-flight requests abort automatically on teardown**;
 nothing to wire.
 
+:::gothic core@>=1.8.0-beta.2
+**Need to cancel a request yourself and wait for it to settle?** Use
+`FetchCancelable(url, cfg...) *FetchHandle`: `h.Cancel()` is idempotent and
+safe from any goroutine/callback, and `<-h.Result` yields exactly one
+`FetchResult` for success, failure, explicit cancel, context cancel/deadline,
+scope teardown, or instance halt. Context-powered variants:
+`FetchChanContext(ctx, url, cfg...)`, blocking `FetchContext(ctx, url, cfg...)`,
+and callback `FetchAsyncContext(ctx, url, cfg, done)` (any `context.Context`
+works); `FetchAsyncCancelable(url, cfg, done) *FetchHandle` is the callback
+shape with a cancel handle. Callback `done` runs once in the calling scope and
+is suppressed on scope teardown/instance halt (the handle `Result` still settles
+with `ErrFetchCancelled`). On cancellation `res.Err` is `ErrFetchCancelled`
+or `ErrFetchTimeout` (`errors.Is`); cancellation aborts the real
+`AbortController`, releases callbacks, works pre-dispatch (including while AWS
+body signing is pending, issuing no fetch), and is a local acknowledgment — not
+proof the server stopped processing. `Fetch`/`FetchAsync`/`FetchChan` are
+unchanged.
+:::
+
 `resp.MapAny()` is the untyped read of a JSON body: object →
 `map[string]any`, number → `float64`; never panics; requires a JSON
 **object** root.

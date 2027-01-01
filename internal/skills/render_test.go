@@ -278,7 +278,7 @@ func TestEmbeddedBodiesVersionBlocks(t *testing.T) {
 		"gothic-config-deploy": 5,
 		"gothic-dev-mcp":       6,
 		"gothic-engine":        4,
-		"gothic-pages":         6,
+		"gothic-pages":         7,
 		"gothic-philosophy":    4,
 		"gothic-seo-geo":       0,
 	}
